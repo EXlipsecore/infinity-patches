@@ -1,0 +1,90 @@
+From 84e181d080608fdd9a8ed86c9f7d84648e3b8b9b Mon Sep 17 00:00:00 2001
+From: EXlipsecore <idklife786@gmail.com>
+Date: Mon, 28 Dec 2026 15:27:00 +0530
+Subject: [PATCH 3/3] SystemUI: Keep live charging info updating on Lockscreen
+ and AOD
+
+Allows battery indication refresh while dozing on AOD, respects DeviceSettings fast-charge toggle, and raises keyguard indication maxLines to 3 so live A/W/V/C never clips.
+---
+ .../SystemUI/res/layout/keyguard_bottom_area.xml |  2 +-
+ .../keyguard/ui/view/KeyguardIndicationArea.kt   |  2 +-
+ .../statusbar/KeyguardIndicationController.java  | 16 ++++++++++++++--
+ 3 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/packages/SystemUI/res/layout/keyguard_bottom_area.xml b/packages/SystemUI/res/layout/keyguard_bottom_area.xml
+index bb7dbcc0..c92c8716 100644
+--- a/packages/SystemUI/res/layout/keyguard_bottom_area.xml
++++ b/packages/SystemUI/res/layout/keyguard_bottom_area.xml
+@@ -70,7 +70,7 @@
+             android:paddingStart="@dimen/keyguard_indication_text_padding"
+             android:paddingEnd="@dimen/keyguard_indication_text_padding"
+             android:textAppearance="@style/TextAppearance.Keyguard.BottomArea"
+-            android:maxLines="2"
++            android:maxLines="3"
+             android:ellipsize="end"
+             android:alpha=".8"
+             android:accessibilityLiveRegion="polite"
+diff --git a/packages/SystemUI/src/com/android/systemui/keyguard/ui/view/KeyguardIndicationArea.kt b/packages/SystemUI/src/com/android/systemui/keyguard/ui/view/KeyguardIndicationArea.kt
+index 6748a358..271b11b4 100644
+--- a/packages/SystemUI/src/com/android/systemui/keyguard/ui/view/KeyguardIndicationArea.kt
++++ b/packages/SystemUI/src/com/android/systemui/keyguard/ui/view/KeyguardIndicationArea.kt
+@@ -76,7 +76,7 @@ class KeyguardIndicationArea(context: Context, private val attrs: AttributeSet?)
+             setEllipsize(TextUtils.TruncateAt.END)
+             setAlpha(0.8f)
+             setMinHeight(R.dimen.keyguard_indication_text_min_height.dp())
+-            setMaxLines(2)
++            setMaxLines(3)
+             setVisibility(View.GONE)
+ 
+             val padding = R.dimen.keyguard_indication_text_padding.dp()
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java b/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
+index b90d1dda..00cfad30 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
+@@ -1411,7 +1411,17 @@ public class KeyguardIndicationController {
+         final boolean hasChargingTime = mChargingTimeRemaining > 0;
+         int chargingId;
+         if (mPowerPluggedInWired) {
+-            switch (mChargingSpeed) {
++            int effectiveChargingSpeed = mChargingSpeed;
++        final int chargeHudMode = Settings.System.getIntForUser(
++                mContext.getContentResolver(),
++                "device_settings_charge_hud_mode", 0, UserHandle.USER_CURRENT);
++        if (chargeHudMode == 1 && (effectiveChargingSpeed == BatteryStatus.CHARGING_FAST
++                || effectiveChargingSpeed == BatteryStatus.CHARGING_OEM)) {
++            effectiveChargingSpeed = BatteryStatus.CHARGING_REGULAR;
++        } else if (chargeHudMode == 2 && effectiveChargingSpeed != BatteryStatus.CHARGING_UNKNOWN) {
++            effectiveChargingSpeed = BatteryStatus.CHARGING_SLOWLY;
++        }
++        switch (effectiveChargingSpeed) {
+                 case BatteryStatus.CHARGING_OEM:
+                     if (mHasDashCharger) {
+                         chargingId = hasChargingTime
+@@ -1690,6 +1700,7 @@ public class KeyguardIndicationController {
+             mChargingCurrent = status.maxChargingCurrent;
+             mChargingVoltage = status.maxChargingVoltage;
+             mChargingWattage = status.maxChargingWattage;
++            final int prevChargingSpeed = mChargingSpeed;
+             mChargingSpeed = status.getChargingSpeed(mContext);
+             mChargingStatus = status.chargingStatus;
+             mBatteryLevel = status.level;
+@@ -1705,6 +1716,7 @@ public class KeyguardIndicationController {
+                     if (mPowerPluggedIn) {
+                         long now = SystemClock.elapsedRealtime();
+                         if (mChargingTimeRemaining < 0 || !wasPluggedIn
++                                || mChargingSpeed != prevChargingSpeed
+                                 || now - mLastChargeTimeComputeMs >= 3000) {
+                             mChargingTimeRemaining = mBatteryInfo.computeChargeTimeRemaining();
+                             mLastChargeTimeComputeMs = now;
+@@ -1722,7 +1734,7 @@ public class KeyguardIndicationController {
+ 
+             mKeyguardLogger.logRefreshBatteryInfo(isChargingOrFull, mPowerPluggedIn, mBatteryLevel,
+                     mBatteryDefender);
+-            if (ScrimUtils.get().isKeyguardShowing()) {
++            if (mVisible || mDozing || ScrimUtils.get().isKeyguardShowing()) {
+                 updateDeviceEntryIndication(!wasPluggedIn && mPowerPluggedInWired);
+             }
+         }
+-- 
+2.47.3
+
