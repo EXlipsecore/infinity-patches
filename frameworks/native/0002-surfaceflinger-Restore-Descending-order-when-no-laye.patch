@@ -1,0 +1,30 @@
+From 48637114fbd6dfad470b807d4866a0ba0eed5754 Mon Sep 17 00:00:00 2001
+From: EXlipsecore <idklife786@gmail.com>
+Date: Mon, 28 Dec 2026 15:21:00 +0530
+Subject: [PATCH 2/4] surfaceflinger: Restore Descending order when no layers
+ have votes
+
+Prevents 120Hz LTPO panels from getting trapped at 90Hz/60Hz after touch boost expires.
+---
+ services/surfaceflinger/Scheduler/RefreshRateSelector.cpp | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/services/surfaceflinger/Scheduler/RefreshRateSelector.cpp b/services/surfaceflinger/Scheduler/RefreshRateSelector.cpp
+index 04dba49..28a23c1 100644
+--- a/services/surfaceflinger/Scheduler/RefreshRateSelector.cpp
++++ b/services/surfaceflinger/Scheduler/RefreshRateSelector.cpp
+@@ -815,10 +815,9 @@ auto RefreshRateSelector::getRankedFrameRatesLocked(const std::vector<LayerRequi
+         return {ranking, GlobalSignals{.idle = true}};
+     }
+ 
+-    // LMO Edit: If there are no layers, prefer to stay with the current config
+     if (layers.empty() || noVoteLayers == layers.size()) {
+         ALOGV("No layers with votes");
+-        const auto ranking = rankFrameRates(anchorGroup, RefreshRateOrder::Ascending, activeMode.getId());
++        const auto ranking = rankFrameRates(anchorGroup, RefreshRateOrder::Descending);
+         SFTRACE_FORMAT_INSTANT("%s (No layers with votes)",
+                                to_string(ranking.front().frameRateMode.fps).c_str());
+         return {ranking, kNoSignals};
+-- 
+2.47.3
+
