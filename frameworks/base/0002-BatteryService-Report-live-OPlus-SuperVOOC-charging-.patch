@@ -1,0 +1,194 @@
+From 78e12b8e46d250d4b56639e5565116159c84f300 Mon Sep 17 00:00:00 2001
+From: EXlipsecore <idklife786@gmail.com>
+Date: Mon, 28 Dec 2026 15:26:00 +0530
+Subject: [PATCH 2/3] BatteryService: Report live OPlus SuperVOOC charging
+ power
+
+Reads live Vbus x |Ibat| dual-cell power during SuperVOOC, falls back to |Ibat| on non-VOOC adapters so wattage never drops to 0W, and syncs DeviceSettings fast-charge toggle state.
+---
+ .../settingslib/fuelgauge/BatteryStatus.java  | 20 ++++-
+ .../com/android/server/BatteryService.java    | 81 ++++++++++++++++++-
+ 2 files changed, 97 insertions(+), 4 deletions(-)
+
+diff --git a/packages/SettingsLib/src/com/android/settingslib/fuelgauge/BatteryStatus.java b/packages/SettingsLib/src/com/android/settingslib/fuelgauge/BatteryStatus.java
+index b5a07ec2..3d9de5a0 100644
+--- a/packages/SettingsLib/src/com/android/settingslib/fuelgauge/BatteryStatus.java
++++ b/packages/SettingsLib/src/com/android/settingslib/fuelgauge/BatteryStatus.java
+@@ -36,6 +36,8 @@ import static android.os.OsProtoEnums.BATTERY_PLUGGED_NONE;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.os.BatteryManager;
++import android.os.UserHandle;
++import android.provider.Settings;
+ 
+ import com.android.settingslib.R;
+ 
+@@ -178,17 +180,30 @@ public class BatteryStatus {
+     }
+ 
+     /** Return current charging speed is fast, slow or normal. */
++    private static int applyChargeHudModeOverride(Context context, int speed) {
++        if (speed == CHARGING_UNKNOWN) return speed;
++        try {
++            final int hudMode = Settings.System.getIntForUser(
++                    context.getContentResolver(),
++                    "device_settings_charge_hud_mode", 0, UserHandle.USER_CURRENT);
++            if (hudMode == 1) return CHARGING_REGULAR;
++            else if (hudMode == 2) return CHARGING_SLOWLY;
++        } catch (Exception ignored) {}
++        return speed;
++    }
++
+     public final int getChargingSpeed(Context context) {
+         final int slowThreshold = context.getResources().getInteger(
+                 R.integer.config_chargingSlowlyThreshold);
+         final int fastThreshold = context.getResources().getInteger(
+                 getFastChargingThresholdResId());
+ 
+-        return oemChargeStatus ? CHARGING_OEM :
++        final int baseSpeed = oemChargeStatus ? CHARGING_OEM :
+                 maxChargingWattage <= 0 ? CHARGING_UNKNOWN :
+                 maxChargingWattage < slowThreshold ? CHARGING_SLOWLY :
+                         maxChargingWattage > fastThreshold ? CHARGING_FAST :
+                                 CHARGING_REGULAR;
++        return applyChargeHudModeOverride(context, baseSpeed);
+     }
+ 
+     @Override
+@@ -396,7 +411,8 @@ public class BatteryStatus {
+                 batteryChangedIntent.getIntExtra(EXTRA_MAX_CHARGING_CURRENT, -1);
+         int maxChargingMicroVolt = batteryChangedIntent.getIntExtra(EXTRA_MAX_CHARGING_VOLTAGE, -1);
+ 
+-        return calculateChargingSpeed(context, maxChargingMicroCurrent, maxChargingMicroVolt);
++        return applyChargeHudModeOverride(context,
++                calculateChargingSpeed(context, maxChargingMicroCurrent, maxChargingMicroVolt));
+     }
+ 
+     /**
+diff --git a/services/core/java/com/android/server/BatteryService.java b/services/core/java/com/android/server/BatteryService.java
+index 6233b196..6a88404b 100644
+--- a/services/core/java/com/android/server/BatteryService.java
++++ b/services/core/java/com/android/server/BatteryService.java
+@@ -322,6 +322,13 @@ public final class BatteryService extends SystemService {
+     private String mOemFastChargerStatusPath;
+     private String mOemFastChargerStatusPath2;
+     private String mOemFastChargerStatusValue;
++    private volatile boolean mBootCompleted;
++    private int mChargeHudMode = 0;
++    private static final String USB_VOLTAGE_PATH = "/sys/class/power_supply/usb/voltage_now";
++    private static final String USB_CURRENT_PATH = "/sys/class/power_supply/usb/current_now";
++    private static final String BATT_VOLTAGE_PATH = "/sys/class/power_supply/battery/voltage_now";
++    private static final String BATT_CURRENT_PATH = "/sys/class/power_supply/battery/current_now";
++    private static final String VOOC_ACTIVE_PATH = "/sys/class/oplus_chg/battery/voocchg_ing";
+ 
+     private long mDischargeStartTime;
+     private int mDischargeStartLevel;
+@@ -565,6 +572,27 @@ public final class BatteryService extends SystemService {
+                 updateBatteryWarningLevelLocked();
+             }
+         } else if (phase == PHASE_BOOT_COMPLETED) {
++            synchronized (mLock) {
++                mBootCompleted = true;
++                final ContentResolver resolver = mContext.getContentResolver();
++                mChargeHudMode = Settings.System.getIntForUser(
++                        resolver, "device_settings_charge_hud_mode", 0,
++                        UserHandle.USER_CURRENT);
++                ContentObserver chargeHudObs = new ContentObserver(mHandler) {
++                    @Override
++                    public void onChange(boolean selfChange) {
++                        synchronized (mLock) {
++                            mChargeHudMode = Settings.System.getIntForUser(
++                                    resolver, "device_settings_charge_hud_mode", 0,
++                                    UserHandle.USER_CURRENT);
++                            processValuesLocked(true);
++                        }
++                    }
++                };
++                resolver.registerContentObserver(
++                        Settings.System.getUriFor("device_settings_charge_hud_mode"),
++                        false, chargeHudObs, UserHandle.USER_ALL);
++            }
+             mLineageBatteryLights = new LineageBatteryLights(mContext,
+                     new LineageBatteryLights.LedUpdater() {
+                 public void update() {
+@@ -858,6 +886,7 @@ public final class BatteryService extends SystemService {
+         }
+ 
+         mOemCharger = mHasOemCharger && isOemCharger();
++        updateOemChargingPowerLocked();
+ 
+         if (force
+                 || (mHealthInfo.batteryStatus != mLastBroadcastBatteryStatus
+@@ -1248,7 +1277,55 @@ public final class BatteryService extends SystemService {
+         }
+     }
+ 
++    private int readUsbSupplyInt(String path) {
++        try {
++            String s = FileUtils.readTextFile(new File(path), 64, null).trim();
++            return Integer.parseInt(s);
++        } catch (Exception e) {
++            return Integer.MIN_VALUE;
++        }
++    }
++
++    private void updateOemChargingPowerLocked() {
++        if (!mBootCompleted
++                || (!mHealthInfo.chargerAcOnline && !mHealthInfo.chargerUsbOnline)) {
++            return;
++        }
++        if (readUsbSupplyInt(VOOC_ACTIVE_PATH) == 1) {
++            int iBatt = readUsbSupplyInt(BATT_CURRENT_PATH);
++            int vBus = readUsbSupplyInt(USB_VOLTAGE_PATH);
++            if (vBus <= 0) {
++                int vCell = readUsbSupplyInt(BATT_VOLTAGE_PATH);
++                if (vCell > 0) {
++                    vBus = vCell * 2;
++                }
++            }
++            if (vBus > 0 && iBatt != Integer.MIN_VALUE && iBatt != 0) {
++                mHealthInfo.maxChargingVoltageMicrovolts = vBus;
++                mHealthInfo.maxChargingCurrentMicroamps = Math.abs(iBatt) * 1000;
++            }
++        } else {
++            int vUsb = readUsbSupplyInt(USB_VOLTAGE_PATH);
++            int iUsb = readUsbSupplyInt(USB_CURRENT_PATH);
++            int iBatt = readUsbSupplyInt(BATT_CURRENT_PATH);
++            if (vUsb > 0) {
++                mHealthInfo.maxChargingVoltageMicrovolts = vUsb;
++                if (iUsb > 500000) {
++                    mHealthInfo.maxChargingCurrentMicroamps = iUsb;
++                } else if (iBatt != Integer.MIN_VALUE && Math.abs(iBatt) > 0) {
++                    mHealthInfo.maxChargingCurrentMicroamps = Math.abs(iBatt) * 1000;
++                } else if (iUsb > 0) {
++                    mHealthInfo.maxChargingCurrentMicroamps = iUsb;
++                }
++            }
++        }
++    }
++
+     private boolean isOemCharger() {
++        if (!mBootCompleted || mPlugType == BATTERY_PLUGGED_NONE)
++            return false;
++        if (mChargeHudMode == 1 || mChargeHudMode == 2)
++            return false;
+         if (TextUtils.isEmpty(mOemFastChargerStatusPath)
+                 && TextUtils.isEmpty(mOemFastChargerStatusPath2))
+             return false;
+@@ -1257,11 +1334,11 @@ public final class BatteryService extends SystemService {
+             boolean isFastCharge2 = false;
+             if (!TextUtils.isEmpty(mOemFastChargerStatusPath)) {
+                 isFastCharge = FileUtils.readTextFile(new File(mOemFastChargerStatusPath),
+-                        mOemFastChargerStatusValue.length(), null).equals(mOemFastChargerStatusValue);
++                        64, null).trim().equals(mOemFastChargerStatusValue);
+             }
+             if (!TextUtils.isEmpty(mOemFastChargerStatusPath2)) {
+                 isFastCharge2 = FileUtils.readTextFile(new File(mOemFastChargerStatusPath2),
+-                        mOemFastChargerStatusValue.length(), null).equals(mOemFastChargerStatusValue);
++                        64, null).trim().equals(mOemFastChargerStatusValue);
+             }
+             return isFastCharge || isFastCharge2;
+         } catch (IOException e) {
+-- 
+2.47.3
+
