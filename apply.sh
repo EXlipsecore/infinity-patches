@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CHECK_ONLY=0
+if [ "${1:-}" = "--check" ]; then
+  CHECK_ONLY=1
+  shift
+fi
+
+ROM_ROOT="${1:-$(pwd)}"
+PATCH_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ ! -d "$ROM_ROOT/build/soong" ]; then
+  echo "Error: '$ROM_ROOT' does not look like an Android source root." >&2
+  exit 1
+fi
+
+REPOS=(
+  "build/soong"
+  "device/qcom/sepolicy_vndr/sm8550"
+  "frameworks/av"
+  "frameworks/base"
+  "frameworks/native"
+  "packages/apps/LunarisDolby"
+  "packages/modules/Bluetooth"
+  "system/sepolicy"
+  "vendor/infinity"
+)
+
+for repo in "${REPOS[@]}"; do
+  patch_dir="$PATCH_ROOT/$repo"
+  target_dir="$ROM_ROOT/$repo"
+  [ -d "$patch_dir" ] || continue
+  if [ ! -d "$target_dir/.git" ]; then
+    echo "SKIP (missing repo): $repo"
+    continue
+  fi
+  echo "=== $repo ==="
+  for p in "$patch_dir"/*.patch; do
+    [ -f "$p" ] || continue
+    subj=$(grep -m1 '^Subject: ' "$p" | sed 's/^Subject: \[PATCH[^]]*\] //')
+    if git -C "$target_dir" log -n 40 --format='%s' | grep -qxF "$subj"; then
+      echo "  ALREADY APPLIED: $(basename "$p")"
+      continue
+    fi
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+      git -C "$target_dir" apply --check "$p"
+      echo "  CHECK OK: $(basename "$p")"
+    else
+      git -C "$target_dir" am --3way "$p"
+      echo "  APPLIED: $(basename "$p")"
+    fi
+  done
+done
+
+echo "Done."
