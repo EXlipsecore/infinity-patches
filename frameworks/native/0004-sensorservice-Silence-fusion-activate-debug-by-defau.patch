@@ -1,0 +1,35 @@
+From 59a31ff0b6d03620c3d119ffb03de739c2ac0882 Mon Sep 17 00:00:00 2001
+From: elpaablo <donopwhile1@gmail.com>
+Date: Wed, 19 Aug 2026 13:25:01 +0100
+Subject: [PATCH 4/4] sensorservice: Silence fusion activate debug by default
+
+The CWB compensation activate log was left at I after bring-up. Gate it
+on DEBUG=0.
+---
+ services/sensorservice/OplusFusionExt.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/services/sensorservice/OplusFusionExt.cpp b/services/sensorservice/OplusFusionExt.cpp
+index 4a8fae0..7f679f6 100644
+--- a/services/sensorservice/OplusFusionExt.cpp
++++ b/services/sensorservice/OplusFusionExt.cpp
+@@ -3,6 +3,7 @@
+  */
+ #undef LOG_TAG
+ #define LOG_TAG "OplusFusionExt"
++#define DEBUG 0
+ 
+ #include "OplusFusionExt.h"
+ 
+@@ -132,7 +133,7 @@ void oplusFusionActivate(int handle, bool enabled) {
+     // the meaningful calls so we can confirm the compensation trigger fires at runtime.
+     int ret = reinterpret_cast<int (*)(void*, int, bool)>(
+             vtableOf(gDeviceExt)[kDevExt_activateFusionSensor])(gDeviceExt, handle, enabled);
+-    if (ret != -19) {
++    if (DEBUG && ret != -19) {
+         ALOGI("fusion: activateFusionSensor(handle=0x%x, enabled=%d) -> %d "
+               "(drove NextGen activateInternal / CWB screenshot monitor)",
+               handle, enabled, ret);
+-- 
+2.47.3
+
