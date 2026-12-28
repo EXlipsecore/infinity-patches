@@ -47,7 +47,7 @@ for repo in "${REPOS[@]}"; do
       git -C "$target_dir" apply --check "$p"
       echo "  CHECK OK: $(basename "$p")"
     else
-      git -C "$target_dir" am --3way "$p"
+      git -C "$target_dir" am --keep-cr --3way "$p"
       echo "  APPLIED: $(basename "$p")"
     fi
   done
