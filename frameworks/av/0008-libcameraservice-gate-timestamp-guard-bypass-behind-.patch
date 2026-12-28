@@ -1,0 +1,43 @@
+From a8bd159df22c48c62911e11915e6b77c794a83ea Mon Sep 17 00:00:00 2001
+From: elpaablo <donopwhile1@gmail.com>
+Date: Mon, 28 Dec 2026 19:04:20 +0000
+Subject: [PATCH] libcameraservice: gate timestamp guard bypass behind
+ ro.camera.relax_timestamp_guard
+
+Oplus capture pipelines (front portrait TurboHDR brackets, ALGO_YUVSR 20x zoom,
+Turbo Night) deliver non-monotonic, ZSL-style frames on requests that are not
+flagged ENABLE_ZSL=true or STILL_CAPTURE. Gate the monotonic-timestamp guard
+bypass behind ro.camera.relax_timestamp_guard so devices shipping the OPlus
+camera port avoid onCaptureBufferLost starvation while other devices retain
+standard AOSP behavior.
+---
+ .../camera/libcameraservice/device3/Camera3OutputUtils.cpp  | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/services/camera/libcameraservice/device3/Camera3OutputUtils.cpp b/services/camera/libcameraservice/device3/Camera3OutputUtils.cpp
+index e351bbf..34098aa 100644
+--- a/services/camera/libcameraservice/device3/Camera3OutputUtils.cpp
++++ b/services/camera/libcameraservice/device3/Camera3OutputUtils.cpp
+@@ -33,6 +33,8 @@
+ 
+ #include <inttypes.h>
+ 
++#include <cutils/properties.h>
++
+ #include <utils/Log.h>
+ #include <utils/SortedVector.h>
+ #include <utils/Trace.h>
+@@ -1159,7 +1161,9 @@ void collectAndRemovePendingOutputBuffers(bool useHalBufManager,
+     // as CAMERA_BUFFER_STATUS_ERROR -> onCaptureBufferLost, starving the Oplus APS merge (one frame
+     // short of MERGE_NUMBER) so the photo never finishes saving. Snapshot buffers don't require
+     // monotonic timestamps, so skip the guard for any still capture (not only ZSL still captures).
+-    bool timestampIncreasing =
++    static const bool sRelaxTimestampGuard =
++            property_get_bool("ro.camera.relax_timestamp_guard", false);
++    bool timestampIncreasing = !sRelaxTimestampGuard &&
+             !(request.stillCapture || request.hasInputBuffer);
+     nsecs_t readoutTimestamp = request.resultExtras.hasReadoutTimestamp ?
+             request.resultExtras.readoutTimestamp : 0;
+-- 
+2.43.0
+

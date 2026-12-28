@@ -1,0 +1,25 @@
+From e2668dfb781c07b561e0e8def87be0d9fcb25112 Mon Sep 17 00:00:00 2001
+From: EXlipsecore <idklife786@gmail.com>
+Date: Mon, 28 Dec 2026 19:04:03 +0000
+Subject: [PATCH] config: Drop Glimpse gallery app
+
+Device ships OPlus OppoGallery2; remove the redundant Glimpse gallery app.
+---
+ config/common_mobile.mk | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/config/common_mobile.mk b/config/common_mobile.mk
+index f412d1e..f3f57ef 100644
+--- a/config/common_mobile.mk
++++ b/config/common_mobile.mk
+@@ -12,7 +12,6 @@ include vendor/infinity/config/lineage_audio.mk
+ PRODUCT_PACKAGES += \
+     AvatarPicker \
+     Canvas \
+-    Glimpse \
+     LatinIME
+ 
+ # Credential storage
+-- 
+2.43.0
+
