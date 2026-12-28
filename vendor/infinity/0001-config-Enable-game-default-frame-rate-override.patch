@@ -1,0 +1,26 @@
+From aae07a2ae1a74a2b317ee0cb1dfc58b8e71644a4 Mon Sep 17 00:00:00 2001
+From: EXlipsecore <idklife786@gmail.com>
+Date: Mon, 28 Dec 2026 15:23:00 +0530
+Subject: [PATCH] config: Enable game default frame rate override
+
+Allows ro.surface_flinger.game_default_frame_rate_override=120 to keep games at 120 FPS on LTPO Auto.
+---
+ config/common.mk | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/config/common.mk b/config/common.mk
+index dab65ee..9fba5bb 100644
+--- a/config/common.mk
++++ b/config/common.mk
+@@ -286,7 +286,7 @@ PRODUCT_COPY_FILES += \
+      GameSpace
+  
+  PRODUCT_PRODUCT_PROPERTIES += \
+-     debug.graphics.game_default_frame_rate.disabled=true
++     debug.graphics.game_default_frame_rate.disabled=false
+ 
+ # Gapps
+ ifeq ($(WITH_GAPPS),true)
+-- 
+2.47.3
+
