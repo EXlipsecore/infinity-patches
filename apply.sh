@@ -38,7 +38,7 @@ for repo in "${REPOS[@]}"; do
   echo "=== $repo ==="
   for p in "$patch_dir"/*.patch; do
     [ -f "$p" ] || continue
-    subj=$(grep -m1 '^Subject: ' "$p" | sed 's/^Subject: \[PATCH[^]]*\] //')
+    subj=$(git mailinfo /dev/null /dev/null < "$p" | sed -n 's/^Subject: //p')
     if git -C "$target_dir" log -n 40 --format='%s' | grep -qxF "$subj"; then
       echo "  ALREADY APPLIED: $(basename "$p")"
       continue
