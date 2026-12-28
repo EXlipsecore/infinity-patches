@@ -1,0 +1,1459 @@
+From 063d1cd78a9957c4f4f02e7224955cee3007f087 Mon Sep 17 00:00:00 2001
+From: EXlipsecore <idklife786@gmail.com>
+Date: Mon, 28 Dec 2026 15:25:00 +0530
+Subject: [PATCH] Bluetooth: Fix turn-off crashes, earbud reconnects, and A2DP
+ timeout
+
+Fixes BT-off UAF/Alarm/AVRCP/async-storage crashes, offline earbud reconnects, HFP/AVRCP/ACL/SDP stability, and 12s A2DP connect timeout while preserving LHDCv5, watches, and OPP.
+---
+ .../bluetooth/a2dp/A2dpStateMachine.java      |   2 +-
+ .../bluetooth/btservice/PhonePolicy.java      |  63 +++-
+ .../bluetooth/hfp/HeadsetStateMachine.java    |   2 +-
+ .../storage/BluetoothStorageManager.kt        |  29 ++
+ system/bta/ag/bta_ag_act.cc                   |  12 +-
+ system/bta/ag/bta_ag_rfc.cc                   |   7 +-
+ system/gd/hci/acl_manager/acl_scheduler.cc    | 345 +++++++++++++++++-
+ system/gd/hci/acl_manager/acl_scheduler.h     |  35 +-
+ .../hci/acl_manager/classic_acl_connection.cc |  39 +-
+ system/gd/hci/acl_manager/classic_impl.h      |  21 +-
+ system/profile/avrcp/connection_handler.cc    |  49 ++-
+ system/profile/avrcp/connection_handler.h     |   4 +-
+ system/profile/avrcp/device.cc                |  49 ++-
+ system/profile/avrcp/device.h                 |   7 +
+ system/stack/a2dp/a2dp_aac.cc                 |  15 +-
+ system/stack/avct/avct_bcb_act.cc             |   3 +
+ system/stack/avct/avct_ccb.cc                 |   2 +-
+ system/stack/avdt/avdt_l2c.cc                 |  23 +-
+ system/stack/btm/btm_sec.cc                   |  28 +-
+ system/stack/sdp/sdp_main.cc                  |  14 +-
+ 20 files changed, 677 insertions(+), 72 deletions(-)
+
+diff --git a/android/app/src/com/android/bluetooth/a2dp/A2dpStateMachine.java b/android/app/src/com/android/bluetooth/a2dp/A2dpStateMachine.java
+index 2f48458..155c914 100644
+--- a/android/app/src/com/android/bluetooth/a2dp/A2dpStateMachine.java
++++ b/android/app/src/com/android/bluetooth/a2dp/A2dpStateMachine.java
+@@ -88,7 +88,7 @@ final class A2dpStateMachine extends StateMachine {
+ 
+     private static final int MESSAGE_CONNECT_TIMEOUT = 201;
+ 
+-    @VisibleForTesting static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(30);
++    @VisibleForTesting static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(12);
+ 
+     private final A2dpService mA2dpService;
+     private final A2dpNativeInterface mA2dpNativeInterface;
+diff --git a/android/app/src/com/android/bluetooth/btservice/PhonePolicy.java b/android/app/src/com/android/bluetooth/btservice/PhonePolicy.java
+index b653cdd..94994a8 100644
+--- a/android/app/src/com/android/bluetooth/btservice/PhonePolicy.java
++++ b/android/app/src/com/android/bluetooth/btservice/PhonePolicy.java
+@@ -55,8 +55,10 @@ import com.android.internal.annotations.VisibleForTesting;
+ 
+ import java.time.Duration;
+ import java.util.ArrayList;
++import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.List;
++import java.util.Map;
+ import java.util.Set;
+ 
+ // Describes the phone policy
+@@ -84,6 +86,9 @@ public class PhonePolicy implements AdapterService.BluetoothStateCallback {
+             "persist.bluetooth.leaudio.bypass_allow_list";
+ 
+     @VisibleForTesting static final Duration CONNECT_OTHER_PROFILES_TIMEOUT = Duration.ofSeconds(6);
++    private static final Duration AUTO_CONNECT_PROFILES_TIMEOUT_DELAYED = Duration.ofMillis(500);
++    private static final int MAX_HFP_CONN_RETRY_COUNT = 2;
++    private static final int DELAY_A2DP_SLEEP_MILLIS = 100;
+ 
+     private final BluetoothStorageManager mStorage;
+     private final AdapterService mAdapterService;
+@@ -91,6 +96,7 @@ public class PhonePolicy implements AdapterService.BluetoothStateCallback {
+     private final Set<BluetoothDevice> mHeadsetRetrySet = new HashSet<>();
+     private final Set<BluetoothDevice> mA2dpRetrySet = new HashSet<>();
+     private final Set<BluetoothDevice> mConnectOtherProfilesDeviceSet = new HashSet<>();
++    private final Map<BluetoothDevice, Integer> mHeadsetFlapCount = new HashMap<>();
+ 
+     @VisibleForTesting boolean mAutoConnectProfilesSupported;
+     @VisibleForTesting boolean mLeAudioEnabledByDefault;
+@@ -108,8 +114,20 @@ public class PhonePolicy implements AdapterService.BluetoothStateCallback {
+ 
+     @Override
+     public void onBluetoothStateChange(int prevState, int newState) {
++        if (prevState == State.TURNING_OFF
++                || newState == State.TURNING_OFF
++                || newState == State.BLE_TURNING_OFF
++                || newState == State.OFF) {
++            mHandler.removeCallbacksAndMessages(null);
++            resetStates();
++            if (prevState == State.TURNING_OFF
++                    || newState == State.BLE_TURNING_OFF
++                    || newState == State.OFF) {
++                mStorage.clearActiveDevices();
++            }
++            return;
++        }
+         if (newState != State.ON) {
+-            // Only act if the adapter has actually changed state from non-ON to ON.
+             return;
+         }
+         resetStates();
+@@ -613,11 +631,25 @@ public class PhonePolicy implements AdapterService.BluetoothStateCallback {
+             }
+             connectOtherProfile(device);
+         } else if (nextState == STATE_DISCONNECTED) {
+-            if (prevState == STATE_CONNECTING || prevState == STATE_DISCONNECTING) {
++            if (profile == BluetoothProfile.HEADSET
++                    && prevState == STATE_DISCONNECTING
++                    && device != null) {
++                mHeadsetFlapCount.merge(device, 1, Integer::sum);
++            }
++            if (prevState == STATE_CONNECTED
++                    || prevState == STATE_CONNECTING
++                    || prevState == STATE_DISCONNECTING) {
+                 if (profile == BluetoothProfile.A2DP || profile == BluetoothProfile.HEADSET) {
+                     mStorage.onDeviceDisconnected(device, profile);
+                 }
+             }
++            if (profile == BluetoothProfile.A2DP
++                    && prevState == STATE_DISCONNECTING
++                    && mConnectOtherProfilesDeviceSet.contains(device)) {
++                Log.d(TAG, "processProfileStateChanged: suppress A2DP retry, "
++                        + "A2DP disconnected while connectOtherProfile timer is pending");
++                mA2dpRetrySet.add(device);
++            }
+             handleAllProfilesDisconnected(device);
+         }
+     }
+@@ -716,6 +748,7 @@ public class PhonePolicy implements AdapterService.BluetoothStateCallback {
+             Log.d(TAG, "handleAllProfilesDisconnected: all profiles disconnected for " + device);
+             mHeadsetRetrySet.remove(device);
+             mA2dpRetrySet.remove(device);
++            mHeadsetFlapCount.remove(device);
+             if (allProfilesEmpty) {
+                 Log.d(TAG, "handleAllProfilesDisconnected: no more devices connected");
+                 // reset retry status so that in the next round we can start retrying connections
+@@ -729,11 +762,24 @@ public class PhonePolicy implements AdapterService.BluetoothStateCallback {
+     private void resetStates() {
+         mHeadsetRetrySet.clear();
+         mA2dpRetrySet.clear();
++        mHeadsetFlapCount.clear();
+     }
+ 
++
++
+     @VisibleForTesting
+     void autoConnect() {
+-        String log = "autoConnect(): ";
++        if (mAdapterService.isQuietModeEnabled()) {
++            Log.i(TAG, "autoConnect(): Bluetooth is in quiet mode. Cancelling autoConnect");
++            return;
++        }
++        mHandler.postDelayed(
++                this::autoConnectProfilesDelayed,
++                AUTO_CONNECT_PROFILES_TIMEOUT_DELAYED.toMillis());
++    }
++
++    private void autoConnectProfilesDelayed() {
++        String log = "autoConnectProfilesDelayed(): ";
+         if (mAdapterService.getState() != State.ON) {
+             Log.e(TAG, log + "Bluetooth is not ON. Exiting autoConnect");
+             return;
+@@ -747,8 +793,14 @@ public class PhonePolicy implements AdapterService.BluetoothStateCallback {
+         if (mostRecentlyActiveA2dpDevice != null) {
+             Log.d(TAG, log + "Most recent A2DP device " + mostRecentlyActiveA2dpDevice);
+             autoConnectHeadset(mostRecentlyActiveA2dpDevice);
+-            autoConnectA2dp(mostRecentlyActiveA2dpDevice);
+-            autoConnectHidHost(mostRecentlyActiveA2dpDevice);
++            final BluetoothDevice targetDevice = mostRecentlyActiveA2dpDevice;
++            mHandler.postDelayed(() -> {
++                if (mAdapterService.getState() != State.ON) {
++                    return;
++                }
++                autoConnectA2dp(targetDevice);
++                autoConnectHidHost(targetDevice);
++            }, DELAY_A2DP_SLEEP_MILLIS);
+             return;
+         }
+ 
+@@ -867,6 +919,7 @@ public class PhonePolicy implements AdapterService.BluetoothStateCallback {
+ 
+         if (headset.isPresent()) {
+             if (!mHeadsetRetrySet.contains(device)
++                    && (mHeadsetFlapCount.getOrDefault(device, 0) < MAX_HFP_CONN_RETRY_COUNT)
+                     && (headset.get().getConnectionPolicy(device) == CONNECTION_POLICY_ALLOWED)
+                     && (headset.get().getConnectionState(device) == STATE_DISCONNECTED)) {
+                 Log.d(TAG, log + "Retrying HFP connection");
+diff --git a/android/app/src/com/android/bluetooth/hfp/HeadsetStateMachine.java b/android/app/src/com/android/bluetooth/hfp/HeadsetStateMachine.java
+index 3c4c1ba..2e12aa9 100644
+--- a/android/app/src/com/android/bluetooth/hfp/HeadsetStateMachine.java
++++ b/android/app/src/com/android/bluetooth/hfp/HeadsetStateMachine.java
+@@ -120,7 +120,7 @@ class HeadsetStateMachine extends StateMachine {
+ 
+     private static final int CLCC_RSP_TIMEOUT_MS = 5000;
+     // NOTE: the value is not "final" - it is modified in the unit tests
+-    @VisibleForTesting static int sConnectTimeoutMs = 30000;
++    @VisibleForTesting static int sConnectTimeoutMs = 12000;
+ 
+     // Number of times we should retry disconnecting audio before
+     // disconnecting the device.
+diff --git a/android/app/src/com/android/bluetooth/storage/BluetoothStorageManager.kt b/android/app/src/com/android/bluetooth/storage/BluetoothStorageManager.kt
+index dd3db0f..aacd769 100644
+--- a/android/app/src/com/android/bluetooth/storage/BluetoothStorageManager.kt
++++ b/android/app/src/com/android/bluetooth/storage/BluetoothStorageManager.kt
+@@ -278,6 +278,7 @@ constructor(
+         Log.d(TAG, "Cleanup started")
+ 
+         runBlocking {
++            clearActiveDevicesInternal()
+             removeUnbondedDevices()
+ 
+             ioScope.cancel()
+@@ -866,6 +867,34 @@ constructor(
+      * @param device The remote Bluetooth device that has disconnected.
+      * @param profileId The profile ID from [BluetoothProfile] that is no longer active.
+      */
++    /**
++     * Clears persisted active A2DP and HFP device lists when Bluetooth is turned OFF.
++     * Prevents stale autoConnect() attempts to offline devices when Bluetooth is turned ON later.
++     */
++    private suspend fun clearActiveDevicesInternal() {
++        try {
++            dataStore.updateData { storage ->
++                if (storage.activeA2DpDevicesList.isEmpty() && storage.activeHfpDevicesList.isEmpty()) {
++                    storage
++                } else {
++                    eventLog.logi(TAG, "Clearing persisted active A2DP/HFP devices on BT off")
++                    storage.toBuilder()
++                        .clearActiveA2DpDevices()
++                        .clearActiveHfpDevices()
++                        .build()
++                }
++            }
++        } catch (e: Exception) {
++            Log.w(TAG, "Failed to clear active devices on BT off", e)
++        }
++    }
++
++    fun clearActiveDevices() {
++        ioScope.launch {
++            clearActiveDevicesInternal()
++        }
++    }
++
+     fun onDeviceDisconnected(device: BluetoothDevice, profileId: Int) =
+         dataStore.blockingUpdateData { storage ->
+             val builder = storage.toBuilder()
+diff --git a/system/bta/ag/bta_ag_act.cc b/system/bta/ag/bta_ag_act.cc
+index cd4c292..c10fb4a 100644
+--- a/system/bta/ag/bta_ag_act.cc
++++ b/system/bta/ag/bta_ag_act.cc
+@@ -701,6 +701,8 @@ static void bta_ag_rfc_collision_timer_cback(void* data) {
+       if (RFCOMM_RemoveConnection(ag_scb->conn_handle) != PORT_SUCCESS) {
+           log::warn("RFCOMM_RemoveConnection failed for handle {}", ag_scb->conn_handle);
+       }
++      log::warn("call rfc failure for handle {}", ag_scb->conn_handle);
++      bta_ag_rfc_fail(ag_scb, tBTA_AG_DATA::kEmpty);
+   }
+ 
+   // 6. Finalize the Incoming Connection
+@@ -772,10 +774,12 @@ void bta_ag_rfc_acp_open(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& data) {
+           bluetooth::metrics::LogBluetoothEvent(
+                   ag_scb.peer_addr, bluetooth::metrics::EventType::RFCOMM_HFP_AG_CONNECTION,
+                   bluetooth::metrics::State::COLLISION_DETECTED_ACCEPT_INCOMING, 0);
+-          status = RFCOMM_RemoveConnection(ag_scb.conn_handle);
+-          if (status != PORT_SUCCESS) {
+-            log::warn("RFCOMM_RemoveConnection failed for {}, handle {}, error {}", dev_addr,
+-                      ag_scb.conn_handle, status);
++          if (!ag_scb.svc_conn) {
++            status = RFCOMM_RemoveConnection(ag_scb.conn_handle);
++            if (status != PORT_SUCCESS) {
++              log::warn("RFCOMM_RemoveConnection failed for {}, handle {}, error {}", dev_addr,
++                        ag_scb.conn_handle, status);
++            }
+           }
+         }
+       } else {
+diff --git a/system/bta/ag/bta_ag_rfc.cc b/system/bta/ag/bta_ag_rfc.cc
+index cf4502f..e68adc5 100644
+--- a/system/bta/ag/bta_ag_rfc.cc
++++ b/system/bta/ag/bta_ag_rfc.cc
+@@ -34,6 +34,8 @@
+ #include "bta/include/bta_rfcomm_metrics.h"
+ #include "bta/include/bta_sec_api.h"
+ #include "bta_api.h"
++#include "stack/include/bt_psm_types.h"
++#include "stack/include/btm_client_interface.h"
+ #include "stack/include/main_thread.h"
+ #include "stack/include/port_api.h"
+ 
+@@ -258,7 +260,10 @@ void bta_ag_start_servers(tBTA_AG_SCB* p_scb, tBTA_SERVICE_MASK services) {
+                                                            sizeof(bta_ag_mgmt_cback_tbl[0])),
+               "callback index out of bound, services=0x{:x}, bd_addr={}", services,
+               p_scb->peer_addr);
+-      int status = RFCOMM_CreateConnectionWithSecurity(
++      get_security_client_interface().BTM_SetSecurityLevel(
++          true, "HFP_AG", BTM_SEC_SERVICE_AG_HANDSFREE, (BTA_SEC_AUTHENTICATE | BTA_SEC_ENCRYPT),
++          BT_PSM_RFCOMM, BTM_SEC_PROTO_RFCOMM, 0);
++  int status = RFCOMM_CreateConnectionWithSecurity(
+               bta_ag_uuid[i], bta_ag_cb.profile[i].scn, true, BTA_AG_MTU, RawAddress::kAny,
+               &(p_scb->serv_handle[i]), bta_ag_mgmt_cback_tbl[management_callback_index],
+               BTA_SEC_AUTHENTICATE | BTA_SEC_ENCRYPT, RfcommCfgInfo{});
+diff --git a/system/gd/hci/acl_manager/acl_scheduler.cc b/system/gd/hci/acl_manager/acl_scheduler.cc
+index 74a9272..e9364c8 100644
+--- a/system/gd/hci/acl_manager/acl_scheduler.cc
++++ b/system/gd/hci/acl_manager/acl_scheduler.cc
+@@ -19,12 +19,19 @@
+ #include <bluetooth/log.h>
+ #include <com_android_bluetooth_flags.h>
+ 
++#include <chrono>
+ #include <deque>
++#include <map>
++#include <memory>
++#include <functional>
+ #include <optional>
+ #include <unordered_set>
+ #include <utility>
+ #include <variant>
+ 
++#include "common/bind.h"
++#include "os/alarm.h"
++
+ namespace bluetooth {
+ namespace hci {
+ 
+@@ -43,6 +50,10 @@ struct RemoteNameRequestQueueEntry {
+ 
+ using QueueEntry = std::variant<AclCreateConnectionQueueEntry, RemoteNameRequestQueueEntry>;
+ 
++// How long an incoming accept waits for a colliding outgoing Create Connection to resolve on its
++// own before the outgoing is cancelled. Well below the controller's Connection Accept Timeout.
++constexpr std::chrono::milliseconds kCollisionGracePeriod(500);
++
+ struct AclScheduler::impl {
+   impl(os::Handler* handler) : handler_(handler) {}
+ 
+@@ -60,7 +71,8 @@ struct AclScheduler::impl {
+   void ReportAclConnectionCompletion(
+           Address address, common::ContextualOnceCallback<void()> handle_outgoing_connection,
+           common::ContextualOnceCallback<void()> handle_incoming_connection,
+-          common::ContextualOnceCallback<void(std::string)> handle_unknown_connection) {
++          common::ContextualOnceCallback<void(std::string)> handle_unknown_connection,
++          bool succeeded) {
+     // Check if an outgoing request (a) exists, (b) is a Create Connection, (c) matches the received
+     // address
+     if (outgoing_entry_.has_value()) {
+@@ -68,12 +80,34 @@ struct AclScheduler::impl {
+       if (entry != nullptr && entry->address == address) {
+         // If so, clear the current entry and advance the queue
+         outgoing_entry_.reset();
++        // If we cancelled this outgoing on purpose to let a colliding incoming connection win (see
++        // OnDeferredIncomingExpired), the controller emits a separate Connection Complete for the
++        // incoming, so the pending incoming survives a failed completion here. A successful one
++        // is matched to the outgoing like any other, and the pending incoming is dropped.
++        bool cancelled_for_incoming = cancelled_outgoing_address_set_.erase(address) != 0;
+         handle_outgoing_connection();
+-        // Check if incoming request also exists for this address
+-        if (incoming_connecting_address_set_.find(address) !=
+-            incoming_connecting_address_set_.end()) {
+-          log::warn("Incoming connection request also exists for {}", address);
+-          incoming_connecting_address_set_.erase(address);
++        auto deferred = deferred_incoming_.find(address);
++        if (deferred != deferred_incoming_.end()) {
++          // The incoming request from the same peer was held back until this outgoing resolved.
++          DeferredIncoming incoming = std::move(deferred->second);
++          deferred_incoming_.erase(deferred);
++          if (incoming.alarm) {
++            incoming.alarm->Cancel();
++          }
++          if (succeeded) {
++            log::info("Outgoing connection to {} succeeded, rejecting colliding incoming", address);
++            incoming_connecting_address_set_.erase(address);
++            incoming.reject();
++          } else {
++            log::info("Outgoing connection to {} failed, accepting colliding incoming", address);
++            incoming.accept();
++          }
++        } else if (incoming_connecting_address_set_.find(address) !=
++                   incoming_connecting_address_set_.end()) {
++          if (!cancelled_for_incoming || succeeded) {
++            log::warn("Incoming connection request also exists for {}", address);
++            incoming_connecting_address_set_.erase(address);
++          }
+         }
+         try_dequeue_next_operation();
+         return;
+@@ -100,6 +134,19 @@ struct AclScheduler::impl {
+       log::error("Outgoing connection failure reported, but we're currently doing an RNR!");
+       return;
+     }
++    // The Create Connection never started at the controller, so there is no collision left to wait
++    // for: release an accept that was held back for this peer.
++    auto deferred = deferred_incoming_.find(entry->address);
++    if (deferred != deferred_incoming_.end()) {
++      DeferredIncoming incoming = std::move(deferred->second);
++      deferred_incoming_.erase(deferred);
++      if (incoming.alarm) {
++        incoming.alarm->Cancel();
++      }
++      log::info("Outgoing connection to {} failed to start, accepting incoming", entry->address);
++      incoming.accept();
++    }
++    cancelled_outgoing_address_set_.erase(entry->address);
+     outgoing_entry_.reset();
+     try_dequeue_next_operation();
+   }
+@@ -114,20 +161,167 @@ struct AclScheduler::impl {
+             },
+             [&]() { cancel_connection(); },
+             [&](auto /* entry */) { cancel_connection_completed(); });
+-    if (!ok) {
+-      log::error("Attempted to cancel connection to {} that does not exist", address);
++    if (ok) {
++      // An accept held back for this peer was waiting on the outgoing connection we just asked to
++      // cancel, so the collision is resolved: release it right behind the Create Connection Cancel
++      // (both go through the same handler, in order) and keep the fallback timer from sending a
++      // second Cancel.
++      auto deferred = deferred_incoming_.find(address);
++      if (deferred != deferred_incoming_.end()) {
++        DeferredIncoming incoming = std::move(deferred->second);
++        deferred_incoming_.erase(deferred);
++        if (incoming.alarm) {
++          incoming.alarm->Cancel();
++        }
++        log::info("Outgoing connection to {} cancelled by the user, accepting incoming", address);
++        cancelled_outgoing_address_set_.insert(address);
++        incoming.accept();
++      }
++      return;
++    }
++    // No outgoing or queued Create Connection matches. If the address is only registered as a
++    // pending incoming connection that will never complete (for instance the caller gave up on
++    // it), clear it here - otherwise it blocks every future outgoing operation (ACL connections
++    // *and* Remote Name Requests, to any peer) until AclScheduler::Stop() runs.
++    if (incoming_connecting_address_set_.erase(address) != 0) {
++      log::info("Cleared pending incoming connection to {} after failed accept", address);
++      try_dequeue_next_operation();
++      return;
++    }
++    log::error("Attempted to cancel connection to {} that does not exist", address);
++  }
++
++  void HandleIncomingConnectionRequest(Address address,
++                                       common::ContextualOnceCallback<void()> accept,
++                                       common::ContextualOnceCallback<void()> reject,
++                                       common::ContextualOnceCallback<void()> cancel_outgoing) {
++    if (stopped_) {
++      log::warn("Scheduler stopped, accepting incoming connection from {} without scheduling",
++                address);
++      accept();
++      return;
++    }
++    // A Create Connection to this address is already at the controller: accepting now would collide
++    // with our own page. Hold the accept back until that outgoing resolves.
++    if (outgoing_entry_.has_value()) {
++      auto* entry = std::get_if<AclCreateConnectionQueueEntry>(&outgoing_entry_.value());
++      if (entry != nullptr && entry->address == address) {
++        log::info("Incoming connection from {} collides with outgoing, deferring accept", address);
++        uint64_t id = ++next_deferred_id_;
++        // The fallback timer lives in the record, so dropping the record (resolved, cancelled or
++        // Stop()) also drops the timer.
++        auto& deferred =
++                deferred_incoming_
++                        .insert_or_assign(address,
++                                          DeferredIncoming{id, std::move(accept), std::move(reject),
++                                                           std::move(cancel_outgoing), nullptr})
++                        .first->second;
++        deferred.alarm = std::make_unique<os::Alarm>(&handler_->thread(), /* isWakeAlarm */ false);
++        deferred.alarm->Schedule(common::BindOnce(&impl::OnDeferredAlarmFired,
++                                                  common::Unretained(this), address, id),
++                                 kCollisionGracePeriod);
++        return;
++      }
++    }
++    // Otherwise drop any queued (not-yet-started) outgoing Create Connection to this address. Such
++    // an entry never reached the controller, so there is no Connection Complete to wait for.
++    auto it = std::find_if(pending_outgoing_operations_.begin(), pending_outgoing_operations_.end(),
++                           [&](const QueueEntry& e) {
++                             auto* p = std::get_if<AclCreateConnectionQueueEntry>(&e);
++                             return p != nullptr && p->address == address;
++                           });
++    if (it != pending_outgoing_operations_.end()) {
++      log::info("Dropping queued outgoing connection to {} to accept incoming", address);
++      pending_outgoing_operations_.erase(it);
++    }
++    accept();
++  }
++
++  // Runs on the alarm's reactor. Go through the handler queue so that anything already queued (such
++  // as the Connection Complete that would resolve the collision) is handled first.
++  void OnDeferredAlarmFired(Address address, uint64_t id) {
++    if (stopped_) {
++      return;
++    }
++    handler_->CallOn(this, &impl::OnDeferredIncomingExpired, address, id);
++  }
++
++  // The outgoing Create Connection did not resolve the collision by itself within the grace period
++  // (the controller is stuck paging and accepting the same peer), so cancel it and accept.
++  void OnDeferredIncomingExpired(Address address, uint64_t id) {
++    if (stopped_) {
++      return;
++    }
++    auto it = deferred_incoming_.find(address);
++    if (it == deferred_incoming_.end() || it->second.id != id) {
++      return;
++    }
++    DeferredIncoming incoming = std::move(it->second);
++    deferred_incoming_.erase(it);
++    if (incoming.alarm) {
++      incoming.alarm->Cancel();
++    }
++    log::info("Outgoing connection to {} still pending, cancelling it to accept incoming", address);
++    cancelled_outgoing_address_set_.insert(address);
++    incoming.cancel_outgoing();
++    incoming.accept();
++  }
++
++  void ReportIncomingAcceptFailure(Address address) {
++    if (incoming_connecting_address_set_.erase(address) != 0) {
++      log::info("Cleared pending incoming connection to {} after failed accept", address);
++      try_dequeue_next_operation();
+     }
+   }
+ 
+   void EnqueueRemoteNameRequest(Address address,
+                                 common::ContextualOnceCallback<void()> start_request,
+                                 common::ContextualOnceCallback<void()> cancel_request_completed) {
+-    pending_outgoing_operations_.push_back(RemoteNameRequestQueueEntry{
+-            address, std::move(start_request), std::move(cancel_request_completed)});
+-    try_dequeue_next_operation();
++    if (stopped_) {
++      log::warn("Scheduler stopped, not enqueuing RemoteNameRequest.");
++      return;
++    }
++    // Fast path: an RNR to a device that already has an established ACL connection does not
++    // need the controller's paging resource, so it must not be starved behind an unrelated
++    // outgoing operation that IS using that resource (e.g. an ACL Create Connection to a
++    // different device). Dispatch immediately, tracked separately from outgoing_entry_/
++    // pending_outgoing_operations_ since it never contends for either.
++    if (is_already_connected_ && is_already_connected_(address) &&
++        !in_flight_connected_rnrs_.contains(address)) {
++      log::info(
++              "RNR target {} already has an ACL connection - dispatching immediately, bypassing "
++              "queue",
++              address);
++      in_flight_connected_rnrs_.insert(address);
++      start_request();
++      return;
++    }
++    if ((incoming_connecting_address_set_.find(address) !=
++         incoming_connecting_address_set_.end()) &&
++        !outgoing_entry_.has_value()) {
++      log::warn("send RemoteNameRequest when incoming acl accepted already");
++      pending_outgoing_operations_.push_front(RemoteNameRequestQueueEntry{
++              address, std::move(start_request), std::move(cancel_request_completed)});
++      auto entry = std::move(pending_outgoing_operations_.front());
++      pending_outgoing_operations_.pop_front();
++      std::visit([](auto&& variant) { variant.callback(); }, entry);
++      outgoing_entry_ = std::move(entry);
++
++    } else {
++      pending_outgoing_operations_.push_back(RemoteNameRequestQueueEntry{
++              address, std::move(start_request), std::move(cancel_request_completed)});
++      try_dequeue_next_operation();
++    }
+   }
+ 
+-  void ReportRemoteNameRequestCompletion(Address /* address */) {
++  void ReportRemoteNameRequestCompletion(Address address) {
++    auto fast_path_it = in_flight_connected_rnrs_.find(address);
++    if (fast_path_it != in_flight_connected_rnrs_.end()) {
++      in_flight_connected_rnrs_.erase(fast_path_it);
++      log::info("Remote name request (already-connected fast path) completed for {}", address);
++      return;
++    }
++
+     if (!outgoing_entry_.has_value()) {
+       log::error("Remote name request completion reported, but none taking place!");
+       return;
+@@ -154,6 +348,13 @@ struct AclScheduler::impl {
+ 
+   void CancelRemoteNameRequest(Address address,
+                                common::ContextualOnceCallback<void()> cancel_request) {
++    if (in_flight_connected_rnrs_.contains(address)) {
++      // Already dispatched via the fast path (mirrors the "already outgoing" cancel branch
++      // below) - actually cancel at the HCI layer; ReportRemoteNameRequestCompletion will clear
++      // the tracking entry once the cancellation completes.
++      cancel_request();
++      return;
++    }
+     auto ok = cancel_outgoing_or_queued_connection(
+             [&](auto& entry) {
+               auto entry_ptr = std::get_if<RemoteNameRequestQueueEntry>(&entry);
+@@ -170,6 +371,23 @@ struct AclScheduler::impl {
+ 
+   void Stop() {
+     stopped_ = true;
++    is_already_connected_ = nullptr;
++    for (auto& kv : deferred_incoming_) {
++      if (kv.second.alarm) {
++        kv.second.alarm->Cancel();
++      }
++    }
++    deferred_incoming_.clear();
++    pending_outgoing_operations_.clear();
++    outgoing_entry_.reset();
++    incoming_connecting_address_set_.clear();
++    cancelled_outgoing_address_set_.clear();
++    in_flight_connected_rnrs_.clear();
++    log::info("AclScheduler stopped: state cleared.");
++  }
++
++  void SetConnectionCheckCallback(std::function<bool(Address)> is_already_connected) {
++    is_already_connected_ = std::move(is_already_connected);
+   }
+ 
+ private:
+@@ -182,7 +400,8 @@ private:
+     }
+     if (const RemoteNameRequestQueueEntry* peek =
+                 std::get_if<RemoteNameRequestQueueEntry>(&pending_outgoing_operations_.front())) {
+-      if (incoming_connecting_address_set_.contains(peek->address)) {
++      if (incoming_connecting_address_set_.contains(peek->address) &&
++          !outgoing_entry_.has_value()) {
+         log::info("Pending incoming connection and outgoing RNR to same peer:{}", peek->address);
+         return true;
+       }
+@@ -242,16 +461,67 @@ private:
+   }
+ 
+   void try_dequeue_next_operation() {
++    log::info("Enter, outgoing_entry_.has_value() : {}", outgoing_entry_.has_value());
++    if (stopped_) {
++      log::warn("Scheduler stopped, skipping callback invocation.");
++      return;
++    }
+     if (ready_to_send_next_operation()) {
+       log::info("Pending connections is not empty; so sending next connection");
+       auto entry = std::move(pending_outgoing_operations_.front());
+       pending_outgoing_operations_.pop_front();
+-      std::visit([](auto&& variant) { variant.callback(); }, entry);
+       outgoing_entry_ = std::move(entry);
+-    } else {
+-      // log the reasons on why we're not sending the next operation
+-      log_try_dequeue_next_operation();
++      std::visit([](auto& v) {
++        auto cb = std::move(v.callback);
++        cb();
++      }, outgoing_entry_.value());
++      log::info("Exit, outgoing_entry_.has_value() : {}", outgoing_entry_.has_value());
++      return;
+     }
++
++    if (!pending_outgoing_operations_.empty()) {
++      if (const auto* peek =
++              std::get_if<RemoteNameRequestQueueEntry>(&pending_outgoing_operations_.front())) {
++        if (incoming_connecting_address_set_.contains(peek->address) && !outgoing_entry_.has_value()) {
++          log::info("Front is eligible RNR; dispatching");
++          auto entry = std::move(pending_outgoing_operations_.front());
++          pending_outgoing_operations_.pop_front();
++          outgoing_entry_ = std::move(entry);
++          std::visit([](auto& v) {
++            auto cb = std::move(v.callback);
++            cb();
++          }, outgoing_entry_.value());
++          log::info("Exit, outgoing_entry_.has_value() : {}", outgoing_entry_.has_value());
++          return;
++        }
++      }
++
++      if (!outgoing_entry_.has_value() && !incoming_connecting_address_set_.empty()) {
++        auto it = std::find_if(
++            pending_outgoing_operations_.begin(), pending_outgoing_operations_.end(),
++            [this](const QueueEntry& e) {
++              if (auto* rnr = std::get_if<RemoteNameRequestQueueEntry>(&e)) {
++                return incoming_connecting_address_set_.count(rnr->address) > 0;
++              }
++              return false;
++            });
++        if (it != pending_outgoing_operations_.end()) {
++          auto entry = std::move(*it);
++          pending_outgoing_operations_.erase(it);
++          outgoing_entry_ = std::move(entry);
++          std::visit([](auto& v) {
++            auto cb = std::move(v.callback);
++            cb();
++          }, outgoing_entry_.value());
++          log::info("Promoted and dispatched eligible RNR from queue.");
++          log::info("Exit, outgoing_entry_.has_value() : {}", outgoing_entry_.has_value());
++          return;
++        }
++      }
++    }
++
++    log_try_dequeue_next_operation();
++    log::info("Exit, outgoing_entry_.has_value() : {}", outgoing_entry_.has_value());
+   }
+ 
+   template <typename T, typename U, typename V>
+@@ -285,6 +555,24 @@ private:
+   std::optional<QueueEntry> outgoing_entry_;
+   std::deque<QueueEntry> pending_outgoing_operations_;
+   std::unordered_set<Address> incoming_connecting_address_set_;
++  // Incoming connection requests whose accept is held back because an outgoing Create Connection to
++  // the same peer is at the controller (see HandleIncomingConnectionRequest).
++  struct DeferredIncoming {
++    uint64_t id;
++    common::ContextualOnceCallback<void()> accept;
++    common::ContextualOnceCallback<void()> reject;
++    common::ContextualOnceCallback<void()> cancel_outgoing;
++    std::unique_ptr<os::Alarm> alarm;
++  };
++  std::map<Address, DeferredIncoming> deferred_incoming_;
++  uint64_t next_deferred_id_ = 0;
++  // Addresses whose outstanding outgoing Create Connection we cancelled on purpose to resolve a
++  // page/accept collision in favor of an incoming connection. Used to avoid erasing the pending
++  // incoming when the cancelled outgoing's failed completion arrives (a successful one means our
++  // connection won after all, and the pending incoming is dropped).
++  std::unordered_set<Address> cancelled_outgoing_address_set_;
++  std::unordered_set<Address> in_flight_connected_rnrs_;
++  std::function<bool(Address)> is_already_connected_;
+   bool stopped_ = false;
+ 
+ public:
+@@ -315,11 +603,12 @@ void AclScheduler::RegisterPendingIncomingConnection(Address address) {
+ void AclScheduler::ReportAclConnectionCompletion(
+         Address address, common::ContextualOnceCallback<void()> handle_outgoing_connection,
+         common::ContextualOnceCallback<void()> handle_incoming_connection,
+-        common::ContextualOnceCallback<void(std::string)> handle_unknown_connection) {
++        common::ContextualOnceCallback<void(std::string)> handle_unknown_connection,
++        bool succeeded) {
+   pimpl_->handler_->Call(&impl::ReportAclConnectionCompletion, common::Unretained(pimpl_.get()),
+                          address, std::move(handle_outgoing_connection),
+                          std::move(handle_incoming_connection),
+-                         std::move(handle_unknown_connection));
++                         std::move(handle_unknown_connection), succeeded);
+ }
+ 
+ void AclScheduler::ReportOutgoingAclConnectionFailure() {
+@@ -334,6 +623,19 @@ void AclScheduler::CancelAclConnection(
+                          std::move(cancel_connection), std::move(cancel_connection_completed));
+ }
+ 
++void AclScheduler::HandleIncomingConnectionRequest(
++        Address address, common::ContextualOnceCallback<void()> accept,
++        common::ContextualOnceCallback<void()> reject,
++        common::ContextualOnceCallback<void()> cancel_outgoing) {
++  pimpl_->handler_->Call(&impl::HandleIncomingConnectionRequest, common::Unretained(pimpl_.get()),
++                         address, std::move(accept), std::move(reject), std::move(cancel_outgoing));
++}
++
++void AclScheduler::ReportIncomingAcceptFailure(Address address) {
++  pimpl_->handler_->Call(&impl::ReportIncomingAcceptFailure, common::Unretained(pimpl_.get()),
++                         address);
++}
++
+ void AclScheduler::EnqueueRemoteNameRequest(
+         Address address, common::ContextualOnceCallback<void()> start_request,
+         common::ContextualOnceCallback<void()> cancel_request_completed) {
+@@ -352,6 +654,11 @@ void AclScheduler::CancelRemoteNameRequest(Address address,
+                          std::move(cancel_request));
+ }
+ 
++void AclScheduler::SetConnectionCheckCallback(std::function<bool(Address)> is_already_connected) {
++  pimpl_->handler_->Call(&impl::SetConnectionCheckCallback, common::Unretained(pimpl_.get()),
++                         std::move(is_already_connected));
++}
++
+ }  // namespace acl_manager
+ }  // namespace hci
+ }  // namespace bluetooth
+diff --git a/system/gd/hci/acl_manager/acl_scheduler.h b/system/gd/hci/acl_manager/acl_scheduler.h
+index 83c1159..9fe1ba8 100644
+--- a/system/gd/hci/acl_manager/acl_scheduler.h
++++ b/system/gd/hci/acl_manager/acl_scheduler.h
+@@ -16,6 +16,7 @@
+ 
+ #pragma once
+ 
++#include <functional>
+ #include <memory>
+ #include <string>
+ 
+@@ -50,11 +51,14 @@ public:
+   void RegisterPendingIncomingConnection(Address address);
+ 
+   // Report that an ACL connection has completed, and dispatch to the appropriate callback based on
+-  // the internal state. Then, start the next operation.
++  // the internal state. Then, start the next operation. `succeeded` is whether the Connection
++  // Complete carried status SUCCESS; it decides how a deferred incoming accept for the same address
++  // is resolved (see HandleIncomingConnectionRequest).
+   virtual void ReportAclConnectionCompletion(
+           Address address, common::ContextualOnceCallback<void()> handle_outgoing_connection,
+           common::ContextualOnceCallback<void()> handle_incoming_connection,
+-          common::ContextualOnceCallback<void(std::string)> handle_unknown_connection);
++          common::ContextualOnceCallback<void(std::string)> handle_unknown_connection,
++          bool succeeded = true);
+ 
+   // Same as above, but for the outgoing ACL connection in particular (and no callbacks)
+   void ReportOutgoingAclConnectionFailure();
+@@ -66,6 +70,27 @@ public:
+                            common::ContextualOnceCallback<void()> cancel_connection,
+                            common::ContextualOnceCallback<void()> cancel_connection_completed);
+ 
++  // Decide when to accept an incoming connection request from `address`, which the caller has
++  // already registered with RegisterPendingIncomingConnection.
++  //  - No outgoing Create Connection to this address is in flight: any queued (not yet sent) one is
++  //    dropped and `accept` runs right away.
++  //  - A Create Connection to this address is already at the controller (page/accept collision):
++  //    `accept` is held back until that outgoing connection completes. If it fails (the controller
++  //    resolves the collision itself, typically with Controller Busy), `accept` runs then and the
++  //    pending incoming is kept for its own Connection Complete. If it succeeds, `reject` runs and
++  //    the pending incoming is dropped. If it is still unresolved after a short grace period,
++  //    `cancel_outgoing` (Create Connection Cancel) and `accept` run. `accept` also runs, without
++  //    the grace period, when the outgoing is cancelled through CancelAclConnection or never
++  //    starts (ReportOutgoingAclConnectionFailure).
++  void HandleIncomingConnectionRequest(Address address,
++                                       common::ContextualOnceCallback<void()> accept,
++                                       common::ContextualOnceCallback<void()> reject,
++                                       common::ContextualOnceCallback<void()> cancel_outgoing);
++
++  // The Accept Connection Request for `address` failed, so no Connection Complete will follow for
++  // it. Drop the pending incoming registration without touching any outgoing connection.
++  void ReportIncomingAcceptFailure(Address address);
++
+   // Schedule a Remote Name Request. When the request is started, start_request will be invoked. If
+   // the request is cancelled before it is dequeued, cancel_request_completed will be invoked.
+   void EnqueueRemoteNameRequest(Address address,
+@@ -82,6 +107,12 @@ public:
+   void CancelRemoteNameRequest(Address address,
+                                common::ContextualOnceCallback<void()> cancel_request);
+ 
++  // Register a predicate the scheduler can use to check whether an address already has an
++  // established ACL connection. An RNR to such an address does not need the controller's paging
++  // resource, so it is dispatched immediately instead of being serialized behind unrelated
++  // outgoing operations. If never set (or it returns false), behavior is unchanged.
++  void SetConnectionCheckCallback(std::function<bool(Address)> is_already_connected);
++
+ private:
+   struct impl;
+   std::unique_ptr<impl> pimpl_;
+diff --git a/system/gd/hci/acl_manager/classic_acl_connection.cc b/system/gd/hci/acl_manager/classic_acl_connection.cc
+index 146d3e8..2bebdfa 100644
+--- a/system/gd/hci/acl_manager/classic_acl_connection.cc
++++ b/system/gd/hci/acl_manager/classic_acl_connection.cc
+@@ -17,6 +17,7 @@
+ #include "hci/acl_manager/classic_acl_connection.h"
+ 
+ #include <base/functional/callback.h>
++#include <atomic>
+ #include <bluetooth/log.h>
+ #include <bluetooth/metrics/os_metrics.h>
+ #include <com_android_bluetooth_flags.h>
+@@ -41,24 +42,45 @@ public:
+     // If callbacks were registered, they should have been delivered.
+     log::assert_that(client_callbacks_ == nullptr || queued_callbacks_.empty(),
+                      "assert failed: client_callbacks_ == nullptr || queued_callbacks_.empty()");
++    alive_->store(false, std::memory_order_release);
++    client_callbacks_ = nullptr;
+   }
+   void RegisterCallbacks(ConnectionManagementCallbacks* callbacks, os::Handler* handler) {
+     client_handler_ = handler;
+     client_callbacks_ = callbacks;
+     while (!queued_callbacks_.empty()) {
+       auto iter = queued_callbacks_.begin();
+-      handler->Post(std::move(*iter));
++      auto alive = alive_;
++      handler->Post(common::BindOnce(
++              [](std::shared_ptr<std::atomic<bool>> alive_flag, base::OnceClosure task) {
++                if (!alive_flag->load(std::memory_order_acquire)) {
++                  log::warn("Dropping queued callback because connection is dead");
++                } else {
++                  std::move(task).Run();
++                }
++              },
++              std::move(alive), std::move(*iter)));
+       queued_callbacks_.erase(iter);
+     }
+   }
+ 
+-#define SAVE_OR_CALL(f, ...)                                                                       \
+-  if (client_handler_ == nullptr) {                                                                \
+-    queued_callbacks_.emplace_back(common::BindOnce(&ConnectionManagementCallbacks::f,             \
+-                                                    common::Unretained(this), ##__VA_ARGS__));     \
+-  } else {                                                                                         \
+-    client_handler_->Post(common::BindOnce(&ConnectionManagementCallbacks::f,                      \
+-                                           common::Unretained(client_callbacks_), ##__VA_ARGS__)); \
++#define SAVE_OR_CALL(f, ...)                                                                   \
++  if (client_handler_ == nullptr) {                                                            \
++    queued_callbacks_.emplace_back(common::BindOnce(&ConnectionManagementCallbacks::f,         \
++                                                    common::Unretained(this), ##__VA_ARGS__)); \
++  } else if (client_callbacks_ != nullptr) {                                                   \
++    auto alive = alive_;                                                                       \
++    client_handler_->Post(common::BindOnce(                                                    \
++            [](std::shared_ptr<std::atomic<bool>> alive_flag, base::OnceClosure task) {        \
++              if (!alive_flag->load(std::memory_order_acquire)) {                              \
++                log::warn("Dropping callback because connection is dead");                     \
++              } else {                                                                         \
++                std::move(task).Run();                                                         \
++              }                                                                                \
++            },                                                                                 \
++            std::move(alive),                                                                  \
++            common::BindOnce(&ConnectionManagementCallbacks::f,                                \
++                             common::Unretained(client_callbacks_), ##__VA_ARGS__)));          \
+   }
+ 
+   void OnConnectionPacketTypeChanged(uint16_t packet_type) override {
+@@ -311,6 +333,7 @@ public:
+   AclConnectionInterface* acl_connection_interface_;
+   os::Handler* client_handler_ = nullptr;
+   ConnectionManagementCallbacks* client_callbacks_ = nullptr;
++  std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+   std::list<base::OnceClosure> queued_callbacks_;
+   Address address_;
+   uint16_t connection_handle_;
+diff --git a/system/gd/hci/acl_manager/classic_impl.h b/system/gd/hci/acl_manager/classic_impl.h
+index 8fa86ab..c8e8175 100644
+--- a/system/gd/hci/acl_manager/classic_impl.h
++++ b/system/gd/hci/acl_manager/classic_impl.h
+@@ -68,9 +68,12 @@ struct classic_impl {
+             handler_->BindOn(this, &classic_impl::on_classic_disconnect),
+             handler_->BindOn(this, &classic_impl::on_incoming_connection),
+             handler_->BindOn(this, &classic_impl::on_read_remote_version_information));
++    acl_scheduler_.SetConnectionCheckCallback(
++            [this](Address address) { return is_classic_link_already_connected(address); });
+   }
+ 
+   ~classic_impl() {
++    acl_scheduler_.SetConnectionCheckCallback(nullptr);
+     hci_layer_.PutAclConnectionInterface();
+     connections.reset();
+   }
+@@ -268,10 +271,12 @@ public:
+     acl_scheduler_.RegisterPendingIncomingConnection(address);
+ 
+     if (is_classic_link_already_connected(address)) {
+-      auto reason = RejectConnectionReason::UNACCEPTABLE_BD_ADDR;
+-      this->reject_connection(RejectConnectionRequestBuilder::Create(address, reason));
++      reject_incoming_connection(address);
+     } else {
+-      this->accept_connection(address);
++      acl_scheduler_.HandleIncomingConnectionRequest(
++              address, handler_->BindOnceOn(this, &classic_impl::accept_connection, address),
++              handler_->BindOnceOn(this, &classic_impl::reject_incoming_connection, address),
++              handler_->BindOnceOn(this, &classic_impl::actually_cancel_connect, address));
+     }
+   }
+ 
+@@ -400,7 +405,8 @@ public:
+                       }
+                       remote_name_request_module->ReportRemoteNameRequestCancellation(address);
+                     },
+-                    base::Unretained(&remote_name_request_module_), address, status));
++                    base::Unretained(&remote_name_request_module_), address, status),
++            status == ErrorCode::SUCCESS);
+   }
+ 
+   void cancel_connect(Address address) {
+@@ -697,7 +703,7 @@ public:
+     auto accept_status = AcceptConnectionRequestStatusView::Create(status);
+     log::assert_that(accept_status.IsValid(), "assert failed: accept_status.IsValid()");
+     if (status.GetStatus() != ErrorCode::SUCCESS) {
+-      cancel_connect(address);
++      acl_scheduler_.ReportIncomingAcceptFailure(address);
+     }
+   }
+ 
+@@ -750,6 +756,11 @@ public:
+             handler_->BindOnceOn(this, &classic_impl::on_accept_connection_status, address));
+   }
+ 
++  void reject_incoming_connection(Address address) {
++    auto reason = RejectConnectionReason::UNACCEPTABLE_BD_ADDR;
++    reject_connection(RejectConnectionRequestBuilder::Create(address, reason));
++  }
++
+   void reject_connection(std::unique_ptr<RejectConnectionRequestBuilder> builder) {
+     acl_connection_interface_->EnqueueCommand(
+             std::move(builder),
+diff --git a/system/profile/avrcp/connection_handler.cc b/system/profile/avrcp/connection_handler.cc
+index d9cb6fa..ca638b1 100644
+--- a/system/profile/avrcp/connection_handler.cc
++++ b/system/profile/avrcp/connection_handler.cc
+@@ -108,7 +108,7 @@ bool ConnectionHandler::Initialize(const ConnectionCallback& callback, AvrcpInte
+   instance_->vol_ = vol;
+ 
+   // Set up the AVRCP acceptor connection
+-  if (!instance_->AvrcpConnect(false, RawAddress::kAny)) {
++  if (!instance_->AvrcpConnect(false, RawAddress::kAny, &instance_->acceptor_arcp_handle_)) {
+     instance_->CleanUp();
+     return false;
+   }
+@@ -121,13 +121,19 @@ bool ConnectionHandler::CleanUp() {
+ 
+   // TODO (apanicke): Cleanup the SDP Entries here
+   std::lock_guard<std::recursive_mutex> lock(device_map_lock);
+-  for (auto entry = instance_->device_map_.begin(); entry != instance_->device_map_.end();) {
+-    auto curr = entry;
+-    entry++;
+-    curr->second->DeviceDisconnected();
+-    instance_->avrc_->Close(curr->first);
+-  }
++  instance_->shutting_down_ = true;
++  auto devices_to_close = std::move(instance_->device_map_);
+   instance_->device_map_.clear();
++  uint8_t acceptor_handle = instance_->acceptor_arcp_handle_;
++  instance_->acceptor_arcp_handle_ = 0xFF;
++  for (auto& entry : devices_to_close) {
++    entry.second->DeviceDisconnected();
++    instance_->avrc_->Close(entry.first);
++  }
++  if (acceptor_handle != 0xFF &&
++      devices_to_close.find(acceptor_handle) == devices_to_close.end()) {
++    instance_->avrc_->Close(acceptor_handle);
++  }
+   instance_->feature_map_.clear();
+ 
+   instance_->weak_ptr_factory_.InvalidateWeakPtrs();
+@@ -252,7 +258,7 @@ bool ConnectionHandler::SdpLookup(const RawAddress& bdaddr, SdpCallback cb, bool
+          AVRC_SUCCESS;
+ }
+ 
+-bool ConnectionHandler::AvrcpConnect(bool initiator, const RawAddress& bdaddr) {
++bool ConnectionHandler::AvrcpConnect(bool initiator, const RawAddress& bdaddr, uint8_t* handle_out) {
+   log::info("Connect to device {}", bdaddr);
+ 
+   tAVRC_CONN_CB open_cb;
+@@ -272,12 +278,18 @@ bool ConnectionHandler::AvrcpConnect(bool initiator, const RawAddress& bdaddr) {
+ 
+   uint8_t handle = 0;
+   uint16_t status = avrc_->Open(&handle, &open_cb, bdaddr);
++  if (status == AVRC_SUCCESS && handle_out != nullptr) {
++    *handle_out = handle;
++  }
+   log::info("handle=0x{:x} status=0x{:x}", handle, status);
+   return status == AVRC_SUCCESS;
+ }
+ 
+ void ConnectionHandler::InitiatorControlCb(uint8_t handle, uint8_t event, uint16_t result,
+                                            const RawAddress* peer_addr) {
++  if (shutting_down_) {
++    return;
++  }
+   DCHECK(!connection_cb_.is_null());
+ 
+   log::info("handle=0x{:x} result=0x{:x} addr={}", handle, result,
+@@ -367,6 +379,13 @@ void ConnectionHandler::InitiatorControlCb(uint8_t handle, uint8_t event, uint16
+     case AVRC_BROWSE_CLOSE_IND_EVT:
+       log::info("Browse Close Event");
+       break;
++    case AVRC_CMD_TIMEOUT_EVT: {
++      std::lock_guard<std::recursive_mutex> lock(device_map_lock);
++      auto device = device_map_.find(handle);
++      if (device != device_map_.end()) {
++        device->second->CommandTimeout(static_cast<uint8_t>(result));
++      }
++    } break;
+     default:
+       log::error("Unknown AVRCP Control event");
+       break;
+@@ -375,6 +394,9 @@ void ConnectionHandler::InitiatorControlCb(uint8_t handle, uint8_t event, uint16
+ 
+ void ConnectionHandler::AcceptorControlCb(uint8_t handle, uint8_t event, uint16_t result,
+                                           const RawAddress* peer_addr) {
++  if (shutting_down_) {
++    return;
++  }
+   DCHECK(!connection_cb_.is_null());
+ 
+   log::info("handle=0x{:x} result=0x{:x} addr={}", handle, result,
+@@ -395,7 +417,7 @@ void ConnectionHandler::AcceptorControlCb(uint8_t handle, uint8_t event, uint16_
+           device_map_.erase(handle);
+         }
+         avrc_->Close(handle);
+-        AvrcpConnect(false, RawAddress::kAny);
++        AvrcpConnect(false, RawAddress::kAny, &acceptor_arcp_handle_);
+         return;
+       }
+       auto&& callback = base::BindRepeating(&ConnectionHandler::SendMessage,
+@@ -443,7 +465,7 @@ void ConnectionHandler::AcceptorControlCb(uint8_t handle, uint8_t event, uint16_
+       }
+       // Open for the next incoming connection. The handle will not be the same
+       // as this one which will be closed when the device is disconnected.
+-      AvrcpConnect(false, RawAddress::kAny);
++      AvrcpConnect(false, RawAddress::kAny, &acceptor_arcp_handle_);
+ 
+       // Check peer audio role: src or sink and connect A2DP after 3 seconds
+       SdpLookupAudioRole(handle);
+@@ -482,6 +504,13 @@ void ConnectionHandler::AcceptorControlCb(uint8_t handle, uint8_t event, uint16_
+     case AVRC_BROWSE_CLOSE_IND_EVT:
+       log::info("Browse Close Event");
+       break;
++    case AVRC_CMD_TIMEOUT_EVT: {
++      std::lock_guard<std::recursive_mutex> lock(device_map_lock);
++      auto device = device_map_.find(handle);
++      if (device != device_map_.end()) {
++        device->second->CommandTimeout(static_cast<uint8_t>(result));
++      }
++    } break;
+     default:
+       log::error("Unknown AVRCP Control event");
+       break;
+diff --git a/system/profile/avrcp/connection_handler.h b/system/profile/avrcp/connection_handler.h
+index abc7d28..953a439 100644
+--- a/system/profile/avrcp/connection_handler.h
++++ b/system/profile/avrcp/connection_handler.h
+@@ -138,6 +138,8 @@ private:
+   ConnectionCallback connection_cb_;
+ 
+   std::map<uint8_t, std::shared_ptr<Device>> device_map_;
++  uint8_t acceptor_arcp_handle_ = 0xFF;
++  bool shutting_down_ = false;
+   // TODO (apanicke): Replace the features with a class that has individual
+   // fields.
+   std::map<RawAddress, uint16_t> feature_map_;
+@@ -150,7 +152,7 @@ private:
+   void SdpCb(RawAddress bdaddr, SdpCallback cb, tSDP_DISCOVERY_DB* disc_db, bool retry,
+              bool incoming_connection, tSDP_STATUS status);
+ 
+-  virtual bool AvrcpConnect(bool initiator, const RawAddress& bdaddr);
++  virtual bool AvrcpConnect(bool initiator, const RawAddress& bdaddr, uint8_t* handle_out = nullptr);
+ 
+   // Callbacks when connecting to a device
+   void InitiatorControlCb(uint8_t handle, uint8_t event, uint16_t result,
+diff --git a/system/profile/avrcp/device.cc b/system/profile/avrcp/device.cc
+index 512fe13..2d2076b 100644
+--- a/system/profile/avrcp/device.cc
++++ b/system/profile/avrcp/device.cc
+@@ -161,7 +161,13 @@ void Device::VendorPacketHandler(uint8_t label, std::shared_ptr<VendorPacket> pk
+           break;
+         }
+ 
++        if (!set_vol_cmd_in_progress_ || label != set_vol_label_) {
++          log::warn("{}: Ignoring stale SetAbsoluteVolume response, label={}", address_, label);
++          return;
++        }
+         set_vol_cmd_in_progress_ = false;
++        set_vol_label_ = MAX_TRANSACTION_LABEL;
++        set_vol_retried_ = false;
+ 
+         if (pkt->GetCType() == CType::REJECTED) {
+           return;
+@@ -648,14 +654,22 @@ void Device::SetVolume(int8_t volume) {
+       pending_volume_ = std::make_optional(volume);
+       return;
+     }
++  }
++
++  SendSetAbsoluteVolume(volume);
++}
+ 
++void Device::SendSetAbsoluteVolume(int8_t volume) {
++  if (com_android_bluetooth_flags_use_returned_absolute_volume()) {
+     set_vol_cmd_in_progress_ = true;
++    set_vol_requested_ = volume;
+   }
+ 
+   auto request = SetAbsoluteVolumeRequestBuilder::MakeBuilder(volume);
+ 
+   uint8_t label = MAX_TRANSACTION_LABEL;
+-  for (uint8_t i = 0; i < MAX_TRANSACTION_LABEL; i++) {
++  for (uint8_t n = 1; n <= MAX_TRANSACTION_LABEL; n++) {
++    uint8_t i = (last_set_vol_label_ + n) % MAX_TRANSACTION_LABEL;
+     if (active_labels_.find(i) == active_labels_.end()) {
+       active_labels_.insert(i);
+       label = i;
+@@ -663,6 +677,8 @@ void Device::SetVolume(int8_t volume) {
+     }
+   }
+ 
++  set_vol_label_ = label;
++  last_set_vol_label_ = label;
+   send_message_cb_.Run(label, false, std::move(request));
+ }
+ 
+@@ -1919,11 +1935,42 @@ void Device::HandleAddressedPlayerUpdate() {
+                                                   addr_player_changed_.second, false));
+ }
+ 
++void Device::CommandTimeout(uint8_t label) {
++  if (!set_vol_cmd_in_progress_ || label != set_vol_label_) {
++    return;
++  }
++
++  active_labels_.erase(label);
++  set_vol_cmd_in_progress_ = false;
++  set_vol_label_ = MAX_TRANSACTION_LABEL;
++
++  std::optional<int8_t> pending = pending_volume_;
++  pending_volume_.reset();
++
++  if (pending.has_value()) {
++    log::warn("{}: SetAbsoluteVolume timed out, sending pending volume {}", address_,
++              (int)pending.value());
++    set_vol_retried_ = false;
++    SetVolume(pending.value());
++  } else if (!set_vol_retried_) {
++    log::warn("{}: SetAbsoluteVolume timed out, retrying volume {}", address_,
++              (int)set_vol_requested_);
++    set_vol_retried_ = true;
++    SendSetAbsoluteVolume(set_vol_requested_);
++  } else {
++    log::warn("{}: SetAbsoluteVolume timed out again, giving up on volume {}", address_,
++              (int)set_vol_requested_);
++    set_vol_retried_ = false;
++  }
++}
++
+ void Device::DeviceDisconnected() {
+   log::info("{} : Device was disconnected", address_);
+   play_pos_update_cb_.Cancel();
+ 
+   set_vol_cmd_in_progress_ = false;
++  set_vol_label_ = MAX_TRANSACTION_LABEL;
++  set_vol_retried_ = false;
+   pending_volume_.reset();
+ 
+   // TODO (apanicke): Once the interfaces are set in the Device construction,
+diff --git a/system/profile/avrcp/device.h b/system/profile/avrcp/device.h
+index 5111d22..5a81d0a 100644
+--- a/system/profile/avrcp/device.h
++++ b/system/profile/avrcp/device.h
+@@ -296,9 +296,12 @@ public:
+    */
+   void DeviceDisconnected();
+ 
++  void CommandTimeout(uint8_t label);
++
+   friend std::ostream& operator<<(std::ostream& out, const Device& c);
+ 
+ private:
++  void SendSetAbsoluteVolume(int8_t volume);
+   // This should always contain one item which represents the root id on the
+   // current player.
+   std::string CurrentFolder() const {
+@@ -372,6 +375,10 @@ private:
+   // Labels used for messages currently in flight.
+   std::set<uint8_t> active_labels_;
+   bool set_vol_cmd_in_progress_ = false;
++  uint8_t set_vol_label_ = MAX_TRANSACTION_LABEL;
++  uint8_t last_set_vol_label_ = MAX_TRANSACTION_LABEL - 1;
++  int8_t set_vol_requested_ = -1;
++  bool set_vol_retried_ = false;
+ 
+   // pending interim labels for VolumeChanged notification
+   std::set<uint8_t> pending_interim_labels_;
+diff --git a/system/stack/a2dp/a2dp_aac.cc b/system/stack/a2dp/a2dp_aac.cc
+index f4b4416..f58a29c 100644
+--- a/system/stack/a2dp/a2dp_aac.cc
++++ b/system/stack/a2dp/a2dp_aac.cc
+@@ -675,9 +675,12 @@ static void aac_source_caps_initialize() {
+   if (aac_source_caps_configured) {
+     return;
+   }
+-  a2dp_aac_source_caps = osi_property_get_bool("persist.bluetooth.a2dp_aac.vbr_supported", false)
+-                                 ? a2dp_aac_vbr_source_caps
+-                                 : a2dp_aac_cbr_source_caps;
++  a2dp_aac_source_caps =
++          (osi_property_get_bool("persist.bluetooth.a2dp_aac.vbr_supported", false) ||
++           osi_property_get_bool("persist.vendor.bt.aac_vbr_frm_ctl.enabled", false) ||
++           osi_property_get_bool("persist.vendor.qcom.bluetooth.aac_vbr_ctl.enabled", false))
++                  ? a2dp_aac_vbr_source_caps
++                  : a2dp_aac_cbr_source_caps;
+ 
+   if (bluetooth::common::IsPtsTestMode()) {
+     // Test AVDTP/SRC/INT/SIG/SMG/BV-33-C requires AVDT_ReconfigReq.
+@@ -939,6 +942,9 @@ tA2DP_STATUS A2dpCodecConfigAacBase::setCodecConfig(const uint8_t* p_peer_codec_
+   uint8_t channelMode;
+   uint16_t sampleRate;
+   btav_a2dp_codec_bits_per_sample_t bits_per_sample;
++  if (is_source_) {
++    aac_source_caps_initialize();
++  }
+   const tA2DP_AAC_CIE* p_a2dp_aac_caps = (is_source_) ? &a2dp_aac_source_caps : &a2dp_aac_sink_caps;
+ 
+   // Save the internal state
+@@ -1299,6 +1305,9 @@ bool A2dpCodecConfigAacBase::setPeerCodecCapabilities(const uint8_t* p_peer_code
+   uint8_t channelMode;
+   uint16_t sampleRate;
+   uint8_t variableBitRateSupport;
++  if (is_source_) {
++    aac_source_caps_initialize();
++  }
+   const tA2DP_AAC_CIE* p_a2dp_aac_caps = (is_source_) ? &a2dp_aac_source_caps : &a2dp_aac_sink_caps;
+ 
+   // Save the internal state
+diff --git a/system/stack/avct/avct_bcb_act.cc b/system/stack/avct/avct_bcb_act.cc
+index 9079743..ef2ee34 100644
+--- a/system/stack/avct/avct_bcb_act.cc
++++ b/system/stack/avct/avct_bcb_act.cc
+@@ -152,6 +152,9 @@ void avct_bcb_chnl_open(tAVCT_BCB* p_bcb, tAVCT_LCB_EVT* /* p_data */) {
+  ******************************************************************************/
+ void avct_bcb_unbind_disc(tAVCT_BCB* /* p_bcb */, tAVCT_LCB_EVT* p_data) {
+   p_data->p_ccb->p_bcb = NULL;
++  if (p_data->p_ccb->p_lcb == NULL) {
++    p_data->p_ccb->allocated = 0;
++  }
+   (*p_data->p_ccb->cc.p_ctrl_cback)(avct_ccb_to_idx(p_data->p_ccb), AVCT_BROWSE_DISCONN_CFM_EVT, 0,
+                                     NULL);
+ }
+diff --git a/system/stack/avct/avct_ccb.cc b/system/stack/avct/avct_ccb.cc
+index 46841b0..eea1c76 100644
+--- a/system/stack/avct/avct_ccb.cc
++++ b/system/stack/avct/avct_ccb.cc
+@@ -85,10 +85,10 @@ void avct_ccb_dealloc(tAVCT_CCB* p_ccb, uint8_t event, uint16_t result, const Ra
+   if (p_ccb->p_bcb == NULL) {
+     memset(p_ccb, 0, sizeof(tAVCT_CCB));
+   } else {
++    p_ccb->p_lcb = NULL;
+     /* control channel is down, but the browsing channel is still connected 0
+      * disconnect it now */
+     avct_bcb_event(p_ccb->p_bcb, AVCT_LCB_UL_UNBIND_EVT, (tAVCT_LCB_EVT*)&p_ccb);
+-    p_ccb->p_lcb = NULL;
+   }
+ 
+   if (event != AVCT_NO_EVT) {
+diff --git a/system/stack/avdt/avdt_l2c.cc b/system/stack/avdt/avdt_l2c.cc
+index cc702af..05912f9 100644
+--- a/system/stack/avdt/avdt_l2c.cc
++++ b/system/stack/avdt/avdt_l2c.cc
+@@ -51,6 +51,7 @@ static void avdt_l2c_connect_ind_cback(const RawAddress& bd_addr, uint16_t lcid,
+ static void avdt_l2c_connect_cfm_cback(uint16_t lcid, tL2CAP_CONN result);
+ static void avdt_l2c_config_cfm_cback(uint16_t lcid, uint16_t result, tL2CAP_CFG_INFO* p_cfg);
+ static void avdt_l2c_config_ind_cback(uint16_t lcid, tL2CAP_CFG_INFO* p_cfg);
++static void avdt_l2c_disconnect_cfm_cback(uint16_t lcid, uint16_t result);
+ static void avdt_l2c_disconnect_ind_cback(uint16_t lcid, bool ack_needed);
+ static void avdt_l2c_congestion_ind_cback(uint16_t lcid, bool is_congested);
+ static void avdt_l2c_data_ind_cback(uint16_t lcid, BT_HDR* p_buf);
+@@ -63,7 +64,7 @@ const tL2CAP_APPL_INFO avdt_l2c_appl = {avdt_l2c_connect_ind_cback,
+                                         avdt_l2c_config_ind_cback,
+                                         avdt_l2c_config_cfm_cback,
+                                         avdt_l2c_disconnect_ind_cback,
+-                                        NULL,
++                                        avdt_l2c_disconnect_cfm_cback,
+                                         avdt_l2c_data_ind_cback,
+                                         avdt_l2c_congestion_ind_cback,
+                                         NULL,
+@@ -348,6 +349,26 @@ static void avdt_l2c_config_ind_cback(uint16_t lcid, tL2CAP_CFG_INFO* p_cfg) {
+   log::verbose("lcid: 0x{:04x}, peer_mtu: {}", lcid, p_tbl->peer_mtu);
+ }
+ 
++/*******************************************************************************
++ *
++ * Function         avdt_l2c_disconnect_cfm_cback
++ *
++ * Description      This is the L2CAP disconnect confirmation callback function.
++ *
++ * Returns          void
++ *
++ ******************************************************************************/
++static void avdt_l2c_disconnect_cfm_cback(uint16_t lcid, uint16_t result) {
++  log::verbose("");
++  AvdtpTransportChannel* p_tbl = avdt_ad_tc_tbl_by_lcid(lcid);
++  if (p_tbl == NULL) {
++    log::warn("Adaptation layer transport channel table is NULL");
++    return;
++  }
++  log::verbose("tcid: {} lcid: 0x{:04x} result: 0x{:04x}", p_tbl->tcid, lcid, result);
++  avdt_ad_tc_close_ind(p_tbl);
++}
++
+ /*******************************************************************************
+  *
+  * Function         avdt_l2c_disconnect_ind_cback
+diff --git a/system/stack/btm/btm_sec.cc b/system/stack/btm/btm_sec.cc
+index bfaa099..922481e 100644
+--- a/system/stack/btm/btm_sec.cc
++++ b/system/stack/btm/btm_sec.cc
+@@ -2811,8 +2811,10 @@ void btm_simple_pair_complete(const RawAddress& bd_addr, uint8_t status) {
+   if (status == HCI_SUCCESS) {
+     p_device->sec_rec.sec_flags |= BTM_SEC_AUTHENTICATED;
+   } else if (status == HCI_ERR_PAIRING_NOT_ALLOWED) {
+-    /* The test spec wants the peer device to get this failure code. */
+-    BtmSecurity::Get().change_pairing_state(BTM_PAIR_STATE_WAIT_DISCONNECT);
++    if (BtmSecurity::Get().pairing_state_ != BTM_PAIR_STATE_IDLE) {
++      /* The test spec wants the peer device to get this failure code. */
++      BtmSecurity::Get().change_pairing_state(BTM_PAIR_STATE_WAIT_DISCONNECT);
++    }
+ 
+     /* Change the timer to 1 second */
+     alarm_set_on_mloop(BtmSecurity::Get().pairing_timer_, BT_1SEC_TIMEOUT_MS,
+@@ -3604,8 +3606,8 @@ void btm_sec_connected(const RawAddress& bda, uint16_t handle, tHCI_STATUS statu
+                        bool locally_initiated, tHCI_ROLE assigned_role) {
+   uint8_t bit_shift = 0;
+ 
+-  if (status == HCI_ERR_CONNECTION_EXISTS) {
+-    log::warn("Connection already exists, ignore");
++  if (status == HCI_ERR_CONNECTION_EXISTS || status == HCI_ERR_CONTROLLER_BUSY) {
++    log::warn("Connection already exists or controller busy, ignore");
+     return;
+   }
+ 
+@@ -4034,10 +4036,20 @@ void btm_sec_disconnected(uint16_t handle, tHCI_REASON reason, std::string comme
+     return;
+   }
+ 
+-  if ((p_device->sec_rec.classic_link == tSECURITY_STATE::AUTHENTICATING ||
+-       p_device->sec_rec.classic_link == tSECURITY_STATE::ENCRYPTING) &&
+-      transport != BT_TRANSPORT_BR_EDR) {
+-    log::debug("Disconnection on the other transport while encrypting BR/EDR");
++  /* A BR/EDR security procedure legitimately passes through several non-IDLE
++   * states (WAIT_AUTH_DELAY -> AUTHENTICATING -> GETTING_NAME -> ENCRYPTING /
++   * AUTHORIZING ...). btm_sec_auth_complete() chains straight from
++   * AUTHENTICATING into GETTING_NAME, so a disconnect on the LE transport can
++   * land while classic_link is any one of these. Preserve the classic procedure
++   * (and its pending callback) for any in-progress state as long as the BR/EDR
++   * ACL is still up. */
++  if (transport != BT_TRANSPORT_BR_EDR &&
++      p_device->sec_rec.classic_link != tSECURITY_STATE::IDLE &&
++      p_device->hci_handle != HCI_INVALID_HANDLE) {
++    log::debug(
++            "Disconnection on the other transport while BR/EDR security procedure in progress "
++            "(classic_link={})",
++            p_device->sec_rec.classic_link);
+     return;
+   }
+ 
+diff --git a/system/stack/sdp/sdp_main.cc b/system/stack/sdp/sdp_main.cc
+index 32536b9..87c9305 100644
+--- a/system/stack/sdp/sdp_main.cc
++++ b/system/stack/sdp/sdp_main.cc
+@@ -107,7 +107,9 @@ static void sdp_connect_cfm(uint16_t l2cap_cid, tL2CAP_CONN result) {
+   /* If the connection response contains success status, then */
+   /* Transition to the next state and startup the timer.      */
+   if ((result == tL2CAP_CONN::L2CAP_CONN_OK) && (p_ccb->con_state == tSDP_STATE::CONN_SETUP)) {
++    p_ccb->connection_id = l2cap_cid;
+     p_ccb->con_state = tSDP_STATE::CFG_SETUP;
++    log::verbose("SDP - Stored CID 0x{:x} for local-initiated connection", l2cap_cid);
+   } else {
+     log::error("invoked with non OK status");
+   }
+@@ -170,6 +172,14 @@ static void sdp_config_cfm(uint16_t l2cap_cid, uint16_t /* initiator */, tL2CAP_
+     return;
+   }
+ 
++  if (p_ccb->connection_id == 0) {
++    log::warn("SDP - Config complete but connection_id was 0, storing CID: 0x{:x}", l2cap_cid);
++    p_ccb->connection_id = l2cap_cid;
++  } else if (p_ccb->connection_id != l2cap_cid) {
++    log::error("SDP - CID mismatch! stored:0x{:x} vs received:0x{:x}",
++               p_ccb->connection_id, l2cap_cid);
++  }
++
+   /* For now, always accept configuration from the other side */
+   p_ccb->con_state = tSDP_STATE::CONNECTED;
+ 
+@@ -177,7 +187,9 @@ static void sdp_config_cfm(uint16_t l2cap_cid, uint16_t /* initiator */, tL2CAP_
+     sdp_disc_connected(p_ccb);
+   } else {
+     /* Start inactivity timer */
+-    alarm_set_on_mloop(p_ccb->sdp_conn_timer, SDP_INACT_TIMEOUT_MS, sdp_conn_timer_timeout, p_ccb);
++    if (p_ccb->sdp_conn_timer) {
++      alarm_set_on_mloop(p_ccb->sdp_conn_timer, SDP_INACT_TIMEOUT_MS, sdp_conn_timer_timeout, p_ccb);
++    }
+   }
+ }
+ 
+-- 
+2.47.3
+
