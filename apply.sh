@@ -25,6 +25,7 @@ REPOS=(
   "packages/modules/Bluetooth"
   "system/sepolicy"
   "vendor/infinity"
+  "vendor/oneplus/sm8550-common"
 )
 
 for repo in "${REPOS[@]}"; do

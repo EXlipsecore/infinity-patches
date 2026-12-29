@@ -1,0 +1,36 @@
+From c834e1d2e6bac02dcc82501d41c3779607278030 Mon Sep 17 00:00:00 2001
+From: EXlipsecore <idklife786@gmail.com>
+Date: Mon, 28 Dec 2026 22:18:30 +0000
+Subject: [PATCH] sm8550-common: Expose libaiboost SP-HAL libraries in
+ public.libraries.txt
+
+Change-Id: I18b97a1f5f218feb1f78d0b09e83de418c73e871
+---
+ proprietary/vendor/etc/public.libraries.txt | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/proprietary/vendor/etc/public.libraries.txt b/proprietary/vendor/etc/public.libraries.txt
+index 5f1682e..ca43405 100644
+--- a/proprietary/vendor/etc/public.libraries.txt
++++ b/proprietary/vendor/etc/public.libraries.txt
+@@ -9,3 +9,17 @@ libarcsoft_scbokeh_video.so
+ libQEGA.qti.so
+ libaiboost.so
+ libaiboost_llm.so
++libarcsoft_hdr_couple_api.so
++libarcsoft_high_dynamic_range_couple.so
++libarcsoft_smart_denoise.so
++libarcsoft_turbo_hdr_raw.so
++libarcsoft_turbo_raw.so
++libarcsoft_qnnhtp.so
++libQnnHtp.so
++libQnnSystem.so
++libQnnHtpV73Stub.so
++libQnnGpu.so
++libAlgoProcess.so
++libOplusSecurity.so
++libalog.so
++libapsfixup.so
+-- 
+2.43.0
+
