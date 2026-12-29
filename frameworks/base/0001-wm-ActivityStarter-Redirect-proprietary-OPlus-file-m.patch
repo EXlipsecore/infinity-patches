@@ -1,4 +1,4 @@
-From b48e494530e8258706f8d9a5370adfedcc2cfcaa Mon Sep 17 00:00:00 2001
+From 07668a88518e36db59e51023f682e72c9c29385d Mon Sep 17 00:00:00 2001
 From: elpaablo <donopwhile1@gmail.com>
 Date: Sat, 20 Jun 2026 12:50:50 +0100
 Subject: [PATCH 1/3] wm: ActivityStarter: Redirect proprietary OPlus file
@@ -18,7 +18,7 @@ SecurityException from the Gallery app.
  1 file changed, 61 insertions(+)
 
 diff --git a/services/core/java/com/android/server/wm/ActivityStarter.java b/services/core/java/com/android/server/wm/ActivityStarter.java
-index ca604268..cdd035a9 100644
+index ca6042683..cdd035a98 100644
 --- a/services/core/java/com/android/server/wm/ActivityStarter.java
 +++ b/services/core/java/com/android/server/wm/ActivityStarter.java
 @@ -646,6 +646,67 @@ class ActivityStarter {
@@ -90,5 +90,5 @@ index ca604268..cdd035a9 100644
                      && !(Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() == null)
                      && !Intent.ACTION_INSTALL_INSTANT_APP_PACKAGE.equals(intent.getAction())
 -- 
-2.47.3
+2.43.0
 

@@ -1,17 +1,17 @@
-From 78e12b8e46d250d4b56639e5565116159c84f300 Mon Sep 17 00:00:00 2001
+From b21cdbaccc12684052a0453571f7429724c27709 Mon Sep 17 00:00:00 2001
 From: EXlipsecore <idklife786@gmail.com>
 Date: Mon, 28 Dec 2026 15:26:00 +0530
-Subject: [PATCH 2/3] BatteryService: Report live OPlus SuperVOOC charging
- power
+Subject: [PATCH 2/3] BatteryService: Report accurate 2S OPlus charging power
+ and SOH capacity
 
-Reads live Vbus x |Ibat| dual-cell power during SuperVOOC, falls back to |Ibat| on non-VOOC adapters so wattage never drops to 0W, and syncs DeviceSettings fast-charge toggle state.
+Uses true 2S dual-cell battery pack voltage (2 * V_cell) x |I_batt| across both SuperVOOC and USB-PD/standard chargers instead of mixing adapter Vbus with battery current, fixes halved dual-cell battery capacity/SOH reporting, and syncs DeviceSettings fast-charge toggle state.
 ---
- .../settingslib/fuelgauge/BatteryStatus.java  | 20 ++++-
- .../com/android/server/BatteryService.java    | 81 ++++++++++++++++++-
- 2 files changed, 97 insertions(+), 4 deletions(-)
+ .../settingslib/fuelgauge/BatteryStatus.java  |  20 ++-
+ .../com/android/server/BatteryService.java    | 117 +++++++++++++++++-
+ 2 files changed, 133 insertions(+), 4 deletions(-)
 
 diff --git a/packages/SettingsLib/src/com/android/settingslib/fuelgauge/BatteryStatus.java b/packages/SettingsLib/src/com/android/settingslib/fuelgauge/BatteryStatus.java
-index b5a07ec2..3d9de5a0 100644
+index b5a07ec2c..3d9de5a00 100644
 --- a/packages/SettingsLib/src/com/android/settingslib/fuelgauge/BatteryStatus.java
 +++ b/packages/SettingsLib/src/com/android/settingslib/fuelgauge/BatteryStatus.java
 @@ -36,6 +36,8 @@ import static android.os.OsProtoEnums.BATTERY_PLUGGED_NONE;
@@ -66,10 +66,10 @@ index b5a07ec2..3d9de5a0 100644
  
      /**
 diff --git a/services/core/java/com/android/server/BatteryService.java b/services/core/java/com/android/server/BatteryService.java
-index 6233b196..6a88404b 100644
+index 6233b1963..9a60c346a 100644
 --- a/services/core/java/com/android/server/BatteryService.java
 +++ b/services/core/java/com/android/server/BatteryService.java
-@@ -322,6 +322,13 @@ public final class BatteryService extends SystemService {
+@@ -322,6 +322,17 @@ public final class BatteryService extends SystemService {
      private String mOemFastChargerStatusPath;
      private String mOemFastChargerStatusPath2;
      private String mOemFastChargerStatusValue;
@@ -79,11 +79,15 @@ index 6233b196..6a88404b 100644
 +    private static final String USB_CURRENT_PATH = "/sys/class/power_supply/usb/current_now";
 +    private static final String BATT_VOLTAGE_PATH = "/sys/class/power_supply/battery/voltage_now";
 +    private static final String BATT_CURRENT_PATH = "/sys/class/power_supply/battery/current_now";
-+    private static final String VOOC_ACTIVE_PATH = "/sys/class/oplus_chg/battery/voocchg_ing";
++    private static final String[] OPLUS_SOH_PATHS = {
++            "/sys/class/oplus_chg/battery/battery_ui_soh",
++            "/sys/class/oplus_chg/battery/ui_soh",
++            "/sys/class/oplus_chg/battery/battery_soh",
++    };
  
      private long mDischargeStartTime;
      private int mDischargeStartLevel;
-@@ -565,6 +572,27 @@ public final class BatteryService extends SystemService {
+@@ -565,6 +576,27 @@ public final class BatteryService extends SystemService {
                  updateBatteryWarningLevelLocked();
              }
          } else if (phase == PHASE_BOOT_COMPLETED) {
@@ -111,7 +115,16 @@ index 6233b196..6a88404b 100644
              mLineageBatteryLights = new LineageBatteryLights(mContext,
                      new LineageBatteryLights.LedUpdater() {
                  public void update() {
-@@ -858,6 +886,7 @@ public final class BatteryService extends SystemService {
+@@ -831,6 +863,8 @@ public final class BatteryService extends SystemService {
+                     + ", mPlugType=" + mPlugType);
+         }
+ 
++        updateOemBatteryCapacityLocked();
++
+         // Let the battery stats keep track of the current level.
+         try {
+             mBatteryStats.setBatteryState(
+@@ -858,6 +892,7 @@ public final class BatteryService extends SystemService {
          }
  
          mOemCharger = mHasOemCharger && isOemCharger();
@@ -119,7 +132,7 @@ index 6233b196..6a88404b 100644
  
          if (force
                  || (mHealthInfo.batteryStatus != mLastBroadcastBatteryStatus
-@@ -1248,7 +1277,55 @@ public final class BatteryService extends SystemService {
+@@ -1248,7 +1283,85 @@ public final class BatteryService extends SystemService {
          }
      }
  
@@ -137,32 +150,62 @@ index 6233b196..6a88404b 100644
 +                || (!mHealthInfo.chargerAcOnline && !mHealthInfo.chargerUsbOnline)) {
 +            return;
 +        }
-+        if (readUsbSupplyInt(VOOC_ACTIVE_PATH) == 1) {
-+            int iBatt = readUsbSupplyInt(BATT_CURRENT_PATH);
-+            int vBus = readUsbSupplyInt(USB_VOLTAGE_PATH);
-+            if (vBus <= 0) {
-+                int vCell = readUsbSupplyInt(BATT_VOLTAGE_PATH);
-+                if (vCell > 0) {
-+                    vBus = vCell * 2;
-+                }
++        // Measure true 2S dual-cell battery pack power (2 * V_cell * |I_batt|)
++        // across both SuperVOOC and USB-PD/standard chargers instead of mixing
++        // adapter-side USB bus voltage with battery-side current.
++        int vPackUv = 0;
++        int vCell = readUsbSupplyInt(BATT_VOLTAGE_PATH);
++        if (vCell > 6_000_000) {
++            vPackUv = vCell;
++        } else if (vCell > 100_000) {
++            vPackUv = vCell * 2;
++        } else if (vCell > 0) {
++            vPackUv = vCell * 2000;
++        } else if (mHealthInfo.batteryVoltageMillivolts > 0) {
++            vPackUv = mHealthInfo.batteryVoltageMillivolts * 2000;
++        }
++
++        int iBatt = readUsbSupplyInt(BATT_CURRENT_PATH);
++        if (vPackUv > 0 && iBatt != Integer.MIN_VALUE && iBatt != 0) {
++            int absIBatt = Math.abs(iBatt);
++            int iPackUa = absIBatt > 100_000 ? absIBatt : absIBatt * 1000;
++            mHealthInfo.maxChargingVoltageMicrovolts = vPackUv;
++            mHealthInfo.maxChargingCurrentMicroamps = iPackUa;
++            return;
++        }
++
++        int vUsb = readUsbSupplyInt(USB_VOLTAGE_PATH);
++        int iUsb = readUsbSupplyInt(USB_CURRENT_PATH);
++        if (vUsb > 0 && iUsb > 0) {
++            mHealthInfo.maxChargingVoltageMicrovolts = vUsb;
++            mHealthInfo.maxChargingCurrentMicroamps = iUsb;
++        }
++    }
++
++    private void updateOemBatteryCapacityLocked() {
++        final int designUah = mHealthInfo.batteryFullChargeDesignCapacityUah;
++        if (designUah <= 0) {
++            return;
++        }
++        // On dual-cell OPlus devices (e.g. aston 2x2750mAh = 5500mAh),
++        // charge_full_design reports marketed 2-cell capacity while charge_full
++        // reports single-cell gauge FCC (~2600mAh), halving displayed battery
++        // capacity and health. Prefer the calibrated OPlus SOH node with a 2x
++        // dual-cell fallback when SOH is unavailable.
++        int soh = -1;
++        for (String path : OPLUS_SOH_PATHS) {
++            int val = readUsbSupplyInt(path);
++            if (val >= 1 && val <= 100) {
++                soh = val;
++                break;
 +            }
-+            if (vBus > 0 && iBatt != Integer.MIN_VALUE && iBatt != 0) {
-+                mHealthInfo.maxChargingVoltageMicrovolts = vBus;
-+                mHealthInfo.maxChargingCurrentMicroamps = Math.abs(iBatt) * 1000;
-+            }
++        }
++        if (soh > 0) {
++            mHealthInfo.batteryFullChargeUah = (int) (((long) designUah * soh) / 100L);
 +        } else {
-+            int vUsb = readUsbSupplyInt(USB_VOLTAGE_PATH);
-+            int iUsb = readUsbSupplyInt(USB_CURRENT_PATH);
-+            int iBatt = readUsbSupplyInt(BATT_CURRENT_PATH);
-+            if (vUsb > 0) {
-+                mHealthInfo.maxChargingVoltageMicrovolts = vUsb;
-+                if (iUsb > 500000) {
-+                    mHealthInfo.maxChargingCurrentMicroamps = iUsb;
-+                } else if (iBatt != Integer.MIN_VALUE && Math.abs(iBatt) > 0) {
-+                    mHealthInfo.maxChargingCurrentMicroamps = Math.abs(iBatt) * 1000;
-+                } else if (iUsb > 0) {
-+                    mHealthInfo.maxChargingCurrentMicroamps = iUsb;
-+                }
++            final int maxUah = mHealthInfo.batteryFullChargeUah;
++            if (maxUah > 0 && ((long) maxUah * 2L) <= (((long) designUah * 115L) / 100L)) {
++                mHealthInfo.batteryFullChargeUah = Math.min(maxUah * 2, designUah);
 +            }
 +        }
 +    }
@@ -175,7 +218,7 @@ index 6233b196..6a88404b 100644
          if (TextUtils.isEmpty(mOemFastChargerStatusPath)
                  && TextUtils.isEmpty(mOemFastChargerStatusPath2))
              return false;
-@@ -1257,11 +1334,11 @@ public final class BatteryService extends SystemService {
+@@ -1257,11 +1370,11 @@ public final class BatteryService extends SystemService {
              boolean isFastCharge2 = false;
              if (!TextUtils.isEmpty(mOemFastChargerStatusPath)) {
                  isFastCharge = FileUtils.readTextFile(new File(mOemFastChargerStatusPath),
@@ -190,5 +233,5 @@ index 6233b196..6a88404b 100644
              return isFastCharge || isFastCharge2;
          } catch (IOException e) {
 -- 
-2.47.3
+2.43.0
 

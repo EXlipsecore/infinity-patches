@@ -1,4 +1,4 @@
-From 84e181d080608fdd9a8ed86c9f7d84648e3b8b9b Mon Sep 17 00:00:00 2001
+From 48442b1ef4181447c5365a3da0526541bc152717 Mon Sep 17 00:00:00 2001
 From: EXlipsecore <idklife786@gmail.com>
 Date: Mon, 28 Dec 2026 15:27:00 +0530
 Subject: [PATCH 3/3] SystemUI: Keep live charging info updating on Lockscreen
@@ -12,7 +12,7 @@ Allows battery indication refresh while dozing on AOD, respects DeviceSettings f
  3 files changed, 16 insertions(+), 4 deletions(-)
 
 diff --git a/packages/SystemUI/res/layout/keyguard_bottom_area.xml b/packages/SystemUI/res/layout/keyguard_bottom_area.xml
-index bb7dbcc0..c92c8716 100644
+index bb7dbcc00..c92c87166 100644
 --- a/packages/SystemUI/res/layout/keyguard_bottom_area.xml
 +++ b/packages/SystemUI/res/layout/keyguard_bottom_area.xml
 @@ -70,7 +70,7 @@
@@ -25,7 +25,7 @@ index bb7dbcc0..c92c8716 100644
              android:alpha=".8"
              android:accessibilityLiveRegion="polite"
 diff --git a/packages/SystemUI/src/com/android/systemui/keyguard/ui/view/KeyguardIndicationArea.kt b/packages/SystemUI/src/com/android/systemui/keyguard/ui/view/KeyguardIndicationArea.kt
-index 6748a358..271b11b4 100644
+index 6748a358f..271b11b4a 100644
 --- a/packages/SystemUI/src/com/android/systemui/keyguard/ui/view/KeyguardIndicationArea.kt
 +++ b/packages/SystemUI/src/com/android/systemui/keyguard/ui/view/KeyguardIndicationArea.kt
 @@ -76,7 +76,7 @@ class KeyguardIndicationArea(context: Context, private val attrs: AttributeSet?)
@@ -38,7 +38,7 @@ index 6748a358..271b11b4 100644
  
              val padding = R.dimen.keyguard_indication_text_padding.dp()
 diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java b/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
-index b90d1dda..00cfad30 100644
+index b90d1ddae..00cfad309 100644
 --- a/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
 +++ b/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
 @@ -1411,7 +1411,17 @@ public class KeyguardIndicationController {
@@ -86,5 +86,5 @@ index b90d1dda..00cfad30 100644
              }
          }
 -- 
-2.47.3
+2.43.0
 
