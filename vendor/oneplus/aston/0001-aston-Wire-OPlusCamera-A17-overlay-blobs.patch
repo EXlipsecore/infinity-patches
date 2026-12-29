@@ -1,0 +1,169 @@
+From: EXlipsecore <idklife786@gmail.com>
+Date: Mon, 28 Dec 2026 22:18:34 +0000
+Subject: [PATCH] aston: Wire OPlusCamera A17 overlay blobs
+
+---
+diff --git a/Android.bp b/Android.bp
+index 8331b2f..3c1933a 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -4,6 +4,8 @@
+ 
+ soong_namespace {
+     imports: [
++        "device/oneplus/aston",
++        "vendor/oplus/camera",
+         "hardware/oplus",
+         "hardware/pixelworks/interfaces",
+         "hardware/qcom-caf/sm8550",
+@@ -7351,7 +7353,7 @@ cc_prebuilt_library_shared {
+                 "libhwconfigurationutil",
+                 "libOpenCL",
+                 "libsync",
+-                "libui",
++                "libui_oplus",
+                 "liboutils",
+                 "liblog",
+                 "libc++",
+@@ -7453,7 +7455,7 @@ cc_prebuilt_library_shared {
+                 "libhardware",
+                 "liblog",
+                 "libutils",
+-                "libui",
++                "libui_oplus",
+                 "libjson",
+                 "android.hardware.graphics.common@1.0",
+                 "android.hardware.graphics.common@1.1",
+@@ -7643,6 +7645,7 @@ cc_prebuilt_library_shared {
+                 "proprietary/odm/lib64/libAlgoProcess.so",
+             ],
+             shared_libs: [
++                "libapsfixup",
+                 "android.hardware.graphics.mapper@4.0",
+                 "android.hardware.graphics.common-V7-ndk",
+                 "libgralloctypes",
+@@ -8000,7 +8003,7 @@ cc_prebuilt_library_shared {
+                 "libOGLManager",
+                 "libDeVIS",
+                 "liblog",
+-                "libui",
++                "libui_oplus",
+                 "libutils",
+                 "libGLESv3",
+                 "libEGL",
+@@ -8247,7 +8250,7 @@ cc_prebuilt_library_shared {
+             shared_libs: [
+                 "liblog",
+                 "libsharebuffer",
+-                "libui",
++                "libui_oplus",
+                 "libutils",
+                 "libnativewindow",
+                 "libc++_shared",
+@@ -11968,7 +11971,7 @@ cc_prebuilt_library_shared {
+             shared_libs: [
+                 "libdmabufheap",
+                 "libnativewindow",
+-                "libui",
++                "libui_oplus",
+                 "libutils",
+                 "libcutils",
+                 "liblog",
+@@ -12862,3 +12865,78 @@ cc_prebuilt_binary {
+     prefer: true,
+     device_specific: true,
+ }
++
++cc_prebuilt_library_shared {
++    name: "libsdk_sr_ref",
++    owner: "oneplus",
++    strip: {
++        none: true,
++    },
++    target: {
++        android_arm64: {
++            srcs: ["proprietary/odm/lib64/libsdk_sr_ref.so"],
++        },
++    },
++    compile_multilib: "64",
++    check_elf_files: false,
++    prefer: true,
++    device_specific: true,
++}
++
++cc_prebuilt_library_shared {
++    name: "sr_models",
++    owner: "oneplus",
++    strip: {
++        none: true,
++    },
++    target: {
++        android_arm64: {
++            srcs: ["proprietary/odm/lib64/sr_models.so"],
++        },
++    },
++    compile_multilib: "64",
++    check_elf_files: false,
++    prefer: true,
++    device_specific: true,
++}
++
++cc_prebuilt_library_shared {
++    name: "libOplusSecurity",
++    owner: "oneplus",
++    strip: {
++        none: true,
++    },
++    target: {
++        android_arm64: {
++            srcs: [
++                "proprietary/odm/lib64/libOplusSecurity.so",
++            ],
++            shared_libs: [
++                "liblog",
++                "libc",
++                "libm",
++                "libdl",
++            ],
++        },
++    },
++    compile_multilib: "64",
++    prefer: true,
++    device_specific: true,
++}
++
++cc_prebuilt_library_shared {
++    name: "sr_ref_models",
++    owner: "oneplus",
++    strip: {
++        none: true,
++    },
++    target: {
++        android_arm64: {
++            srcs: ["proprietary/odm/lib64/sr_ref_models.so"],
++        },
++    },
++    compile_multilib: "64",
++    check_elf_files: false,
++    prefer: true,
++    device_specific: true,
++}
+diff --git a/aston-vendor.mk b/aston-vendor.mk
+index 8931606..34ac07b 100644
+--- a/aston-vendor.mk
++++ b/aston-vendor.mk
+@@ -1384,3 +1384,14 @@ PRODUCT_PACKAGES += \
+ PRODUCT_COPY_FILES += \
+     vendor/oneplus/aston/proprietary/odm/etc/temperature_profile/sys_thermal_control_config.xml:$(TARGET_COPY_OUT_ODM)/etc/temperature_profile/sys_thermal_control_config.xml \
+     vendor/oneplus/aston/proprietary/vendor/etc/thermal-engine.conf:$(TARGET_COPY_OUT_VENDOR)/etc/thermal-engine.conf
++
++PRODUCT_PACKAGES += \
++    libsdk_sr_ref \
++    sr_models \
++    libOplusSecurity \
++    sr_ref_models
++
++PRODUCT_COPY_FILES += \
++    vendor/oneplus/aston/proprietary/odm/etc/camera/license_release_fdc.lic:$(TARGET_COPY_OUT_ODM)/etc/camera/license_release_fdc.lic \
++    vendor/oneplus/aston/proprietary/odm/etc/camera/model/license.lic:$(TARGET_COPY_OUT_ODM)/etc/camera/model/license.lic \
++    vendor/oneplus/aston/proprietary/odm/etc/camera/singleblur/license_release.license:$(TARGET_COPY_OUT_ODM)/etc/camera/singleblur/license_release.license

@@ -54,4 +54,25 @@ for repo in "${REPOS[@]}"; do
   done
 done
 
+# Apply OPlusCamera A17 overlay blobs onto stock TheMuppets vendor/oneplus/aston
+OVERLAY_SRC="$ROM_ROOT/vendor/oplus/camera/aston-vendor-overlay"
+ASTON_VENDOR="$ROM_ROOT/vendor/oneplus/aston"
+ASTON_PATCH="$PATCH_ROOT/vendor/oneplus/aston/0001-aston-Wire-OPlusCamera-A17-overlay-blobs.patch"
+if [ -d "$OVERLAY_SRC" ] && [ -d "$ASTON_VENDOR/.git" ] && [ -f "$ASTON_PATCH" ]; then
+  echo "=== vendor/oneplus/aston (OPlusCamera A17 overlay) ==="
+  subj="aston: Wire OPlusCamera A17 overlay blobs"
+  if git -C "$ASTON_VENDOR" log -n 20 --format='%s' | grep -xF "$subj" >/dev/null; then
+    echo "  ALREADY APPLIED: $(basename "$ASTON_PATCH") + overlay blobs"
+  elif [ "$CHECK_ONLY" -eq 1 ]; then
+    git -C "$ASTON_VENDOR" apply --check "$ASTON_PATCH"
+    echo "  CHECK OK: $(basename "$ASTON_PATCH") + $(find "$OVERLAY_SRC" -type f | wc -l) overlay blobs"
+  else
+    cp -a "$OVERLAY_SRC/." "$ASTON_VENDOR/"
+    git -C "$ASTON_VENDOR" apply "$ASTON_PATCH"
+    git -C "$ASTON_VENDOR" add -A
+    git -C "$ASTON_VENDOR" commit -m "$subj"
+    echo "  APPLIED: $(basename "$ASTON_PATCH") + overlay blobs"
+  fi
+fi
+
 echo "Done."
