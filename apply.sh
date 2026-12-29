@@ -23,7 +23,6 @@ REPOS=(
   "frameworks/native"
   "packages/apps/LunarisDolby"
   "packages/modules/Bluetooth"
-  "system/sepolicy"
   "vendor/infinity"
   "vendor/oneplus/sm8550-common"
 )
